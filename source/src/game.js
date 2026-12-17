@@ -602,15 +602,96 @@ function supportsDuel(){
   modal('Дуэль недоступна','<p>Для прямой связи нужен браузер с поддержкой WebRTC. Попробуй Chrome или Edge.</p>');
   return false;
 }
+function bridgeInvite(fragment){
+  if(task&&!task.open){task.close();task=null;}
+  const host=fragment===undefined;
+  const policy='Браузер зашифрует ходы перед отправкой. Бесплатный ретранслятор itty-sockets увидит IP участников и время обмена. Ключ остаётся в ссылке. Отправляй её только другу.';
+  const how=host?'Создай одну ссылку и отправь её другу. Оставь вкладку открытой. Ответный код не понадобится.':'Друг пригласил тебя в дуэль. После входа вы сразу перейдёте к расстановке кораблей.';
+  const share=host&&typeof navigator.share==='function'?'<button id="bridgeShare" class="sendInvite">'+badge('load')+'Поделиться</button>':'';
+  modal('По одной ссылке','<div class="duelForm" id="bridgeForm"><p>'+how+'</p>'+
+    '<div class="directNote"><strong>Через ретранслятор</strong><p>'+policy+'</p></div>'+
+    '<button id="bridgeStart" class="bar primary" disabled>'+(host?'Создать ссылку':'Войти в дуэль')+'</button>'+
+    (host?'<div id="bridgeOffer" hidden><input readonly id="bridgeLink" autocomplete="off" spellcheck="false" aria-label="Ссылка на дуэль">'+
+    '<button class="bar primary" id="bridgeCopy">Скопировать ссылку</button><div class="inviteActions">'+share+'</div></div>':'')+
+    '<p role="status" id="bridgeStatus"></p><button id="bridgeBack" class="bar">Другие способы</button></div>',true,'globe');
+  const status=$('bridgeStatus'),start=$('bridgeStart'),field=$('bridgeLink'),copy=$('bridgeCopy');
+  const active=()=>dialog.open&&status.isConnected;
+  $('bridgeBack').onclick=()=>{hide();invite();};
+  if(!window.WebSocket||!globalThis.crypto?.subtle){
+    status.textContent='Для этого способа нужен современный браузер. Открой игру по HTTPS в Chrome или Edge.';return;
+  }
+  let room;
+  if(host)start.disabled=false;
+  else SailBridge.room(fragment).then(v=>{
+    if(active()){room=v;start.disabled=false;}
+  }).catch(()=>{if(active())status.textContent='Ссылка повреждена. Попроси друга отправить её целиком.';});
+  if(host){
+    field.onclick=()=>field.select();
+    copy.onclick=async()=>{
+      const ok=await copyField(field);
+      if(!active())return;
+      copy.textContent=ok?'Ссылка скопирована':'Скопировать ссылку';
+      status.textContent=ok?'Ждём друга. Его браузер покажет кнопку «Войти в дуэль».':'Скопируй выделенный текст вручную.';
+    };
+    if($('bridgeShare'))$('bridgeShare').onclick=async()=>{
+      try{await navigator.share({url:field.value});}
+      catch(e){if(active()&&e.name!=='AbortError')status.textContent='Скопируй ссылку и отправь её вручную.';}
+    };
+  }
+  start.onclick=async()=>{
+    start.disabled=true;status.textContent='Подключаемся к ретранслятору…';
+    try{if(host)room=await SailBridge.room();}
+    catch{if(active()){status.textContent='Не удалось создать защищённую ссылку.';start.disabled=false;}return;}
+    if(!active())return;
+    messages.length=0;
+    const next=new SailBridge.Channel(room,host?0:1,()=>{
+      if(task!==next||!active()){next.close();return;}
+      link=next;task=null;begin('net',0,host?0:1);pump();
+    },data=>{
+      if(link!==next)return;
+      if(messages.length>8)throw Error();
+      messages.push(data);pump();
+    },reason=>{
+      if(link===next){connectDrop(reason);return;}
+      if(task!==next||!active())return;
+      task=null;start.disabled=start.hidden=false;
+      if(host){$('bridgeOffer').hidden=true;field.value='';}
+      status.textContent=reason;
+    },state=>{
+      if(link===next){
+        if(state==='retry')notify('Восстанавливаем связь с другом…');
+        if(state==='back')notify('Связь восстановлена');
+        return;
+      }
+      if(task!==next||!active())return;
+      if(state==='retry'){status.textContent='Связь нестабильна. Повторяем подключение…';return;}
+      if(state!=='online')return;
+      if(host){
+        start.hidden=true;$('bridgeOffer').hidden=false;
+        field.value=SailInvite.base()+'?v=13'+room.code;
+        status.textContent='Ждём, пока друг откроет ссылку.';
+      }else status.textContent='Ищем создателя дуэли. Его вкладка должна быть открыта.';
+    });
+    task=next;next.start();
+    setTimeout(()=>{
+      if(task===next&&active()&&!host&&!next.open)
+        status.textContent='Пока нет ответа. Убедитесь, что у друга открыта именно эта дуэль. Если он создал новую, нужна новая ссылка.';
+    },17000);
+  };
+}
+
 function invite(){
-  if(!supportsDuel())return;
+  if(!window.RTCPeerConnection){bridgeInvite();$('bridgeBack').textContent='В порт';$('bridgeBack').onclick=hide;return;}
   const offline=location.protocol==='file:';
-  modal('Дуэль с другом','<p>'+(offline?'В файле ответ можно вставить вручную. Для автоматического подключения <a class="duelHome" href="'+SailInvite.base()+'" target="_blank" rel="noopener noreferrer">открой игру на сайте</a>.':
+  modal('Дуэль с другом','<div class="duelMethods"><p>'+(offline?'В файле ответ можно вставить вручную. Для автоматического подключения <a class="duelHome" href="'+SailInvite.base()+'" target="_blank" rel="noopener noreferrer">открой игру на сайте</a>.':
     'Отправь другу приглашение. Он пришлёт ссылку в ответ. Открой её в этом же браузере, и игра подключится сама.')+'</p>'+
     '<div class="seg"><button id="internet" class="chosen">Интернет</button><button id="lan">Одна сеть Wi-Fi</button></div>'+
     '<p class="note" id="privacy"></p>'+
     '<button class="bar primary" id="host">Создать приглашение</button>'+
-    '<button class="bar" id="join">Ввести приглашение</button>',true,'globe');
+    '<button class="bar" id="join">Ввести приглашение</button>'+
+    '<div class="directNote"><strong>Не получается соединиться?</strong><p>Для разных домашних сетей есть запасной способ с шифрованием через itty-sockets.</p>'+
+    '<button class="bar" id="singleLink">По одной ссылке</button></div></div>',true,'globe');
+  $('singleLink').onclick=()=>bridgeInvite();
   let local=false;
   function select(v){
     local=v;
@@ -649,11 +730,12 @@ function exchange(host,local,fragment=''){
     '<details id="pasteReply"><summary>Вставить ссылку или код</summary>'+input+'</details></div>';
   const guestView='<div id="enterOffer"'+(fragment?' hidden':'')+'><p>Вставь приглашение от друга.</p>'+input+'</div>'+
     '<div id="reply" hidden><p id="howReply">Отправь эту ссылку другу. Когда он её откроет, вы перейдёте к расстановке флота.</p>'+
-    shareLink+manual+'</div>';
+    shareLink+manual+'<button id="startChecks" class="sendInvite">Друг уже ввёл ответ</button></div>';
   modal(host?'Приглашение':'Ответ другу',
     '<div class="duelForm"><div class="duelMode" id="duelMode">'+(fragment?'Приглашение на дуэль':localName())+'</div>'+
-    (host?hostView:guestView)+'<p id="status" role="status" aria-live="polite"></p>'+safety+
-    '<button class="bar" id="restartInvite" hidden>Создать заново</button></div>');
+    (host?hostView:guestView)+'<p class="routeInfo" id="routeInfo" hidden></p><p id="status" role="status" aria-live="polite"></p>'+
+    '<button class="bar primary" id="tryBridge" hidden>По одной ссылке</button>'+
+    '<button class="bar" id="restartInvite" hidden>Создать заново</button>'+safety+'</div>');
   const status=$('status'),button=$('confirmCode'),area=$('incoming'),code=$('code');
   const copy=$('copy'),copyLink=$('copyLink'),field=$('inviteLink'),shareButton=$('shareInvite');
   const active=()=>dialog.open&&status.isConnected;
@@ -667,11 +749,17 @@ function exchange(host,local,fragment=''){
     },data=>{
       if(messages.length>5)throw Error();
       messages.push(data);if(next===link)pump();
-    },reason=>{if(task===next||link===next)connectDrop(reason);});
+    },reason=>{
+      if(link===next)connectDrop(reason);
+      else if(task===next&&active())trouble(next,reason);
+    });
+    next.onTrouble=()=>{if(task===next&&active()&&(!host||next.otherRoute))trouble(next);};
     peer=task=next;
     return next;
   }
-  const release=()=>{if(!host)peer?.releaseAddresses();};
+  const release=()=>startGuest();
+  if(!host)$('startChecks').onclick=()=>startGuest(true);
+  $('tryBridge').onclick=()=>bridgeInvite();
   code.oncopy=field.oncopy=release;
   function sent(source){
     if(!active())return;
@@ -714,14 +802,47 @@ function exchange(host,local,fragment=''){
     button.disabled=host&&!code.value;
     if(host&&button.disabled)$('restartInvite').hidden=false;
   }
-  function timed(next){
-    setTimeout(()=>{
-      if(task===next&&active()&&!next.open){
-        status.textContent='Нет связи. Проверьте, что открыты обе вкладки. Если сеть блокирует прямое соединение, попробуйте другой Wi-Fi.';
-        $('restartInvite').hidden=false;
-      }
-    },24000);
+  function routeSummary(next){
+    const labels={local:'локальный',external:'внешний',none:'нет'};
+    if(!active()||!next?.ownRoute||local)return;
+    $('routeInfo').hidden=false;
+    $('routeInfo').textContent='Ваш адрес · '+labels[next.ownRoute]+(next.otherRoute?'     /     Друг · '+labels[next.otherRoute]:'');
   }
+  function trouble(next,detail){
+    if(peer!==next||!active()||next.open)return;
+    routeSummary(next);
+    const onlyLocal=!local&&next.ownRoute==='local'&&next.otherRoute==='local';
+    const reason=onlyLocal?'Оба браузера нашли только локальные адреса. Они подходят для одной сети.':
+      local?'Проверь, что оба устройства в одной сети Wi-Fi без изоляции клиентов.':
+      next.ownRoute==='local'?'Браузер нашёл только локальный адрес. Попробуй другую сеть или отключи VPN.':
+      next.otherRoute==='local'?'Браузер друга нашёл только локальный адрес. Прямое соединение может быть недоступно.':
+      'Прямой канал не открылся. Такое бывает за двумя домашними роутерами.';
+    const received=host&&next.otherRoute?'Ответный код принят. ':'';
+    status.textContent=received+(detail||reason)+(local?'':' Для игры через разные сети один из вас может создать дуэль по одной ссылке.');
+    $('restartInvite').hidden=false;$('tryBridge').hidden=local;
+    if(next.closed){
+      button.disabled=copy.disabled=copyLink.disabled=true;
+      if(shareButton)shareButton.disabled=true;
+      if($('startChecks'))$('startChecks').hidden=true;
+    }
+  }
+  function timed(next){
+    if(!active()||next.closed||next.open||next.waitTimer)return;
+    next.waitTimer=setTimeout(()=>{
+      if(task===next&&active()&&!next.open){
+        if(!host&&next.pc.iceConnectionState==='connected')
+          status.textContent='Есть прямой маршрут. Ждём, пока друг примет ответ. Оставь вкладку открытой.';
+        else trouble(next);
+      }
+    },host?24000:32000);
+  }
+  function startGuest(now=false){
+    if(host||!active()||!peer||peer.closed||peer.open)return;
+    // Do not race the person carrying a code across two home networks.
+    peer.releaseAddresses(now?0:8000);timed(peer);
+    if(now){$('startChecks').hidden=true;status.textContent='Проверяем прямое подключение…';}
+  }
+
   $('restartInvite').onclick=()=>{hide();exchange(host,local);};
   function showLink(url){
     field.value=url;copyLink.disabled=false;if(shareButton)shareButton.disabled=false;
@@ -736,7 +857,7 @@ function exchange(host,local,fragment=''){
     try{
       const next=create(),value=await next.host();
       if(!active()||next.closed)return;
-      code.value=value;
+      code.value=value;routeSummary(next);
       try{
         const [url,id]=await Promise.all([SailInvite.create(value,local),SailInvite.route(value)]);
         if(!active()||next.closed)return;
@@ -776,9 +897,9 @@ function exchange(host,local,fragment=''){
         $('duelMode').textContent=localName();
       }
       Passage.read(token,true);
-      const next=create(),value=await next.join(token,viaLink);
+      const next=create(),value=await next.join(token,true);
       if(!active()||next.closed)return;
-      code.value=value;copy.disabled=false;
+      code.value=value;copy.disabled=false;routeSummary(next);
       if(viaLink){
         try{
           const url=await SailInvite.reply(token,value);
@@ -806,7 +927,7 @@ function exchange(host,local,fragment=''){
       if(!active()||peer.closed||task!==peer)return;
       await peer.accept(answer);
       if(peer.closed)return;
-      timed(peer);
+      timed(peer);routeSummary(peer);
       if(active()){
         status.textContent='Ответ получен. Устанавливаем соединение…';
         $('pasteReply').open=false;
@@ -819,7 +940,11 @@ function exchange(host,local,fragment=''){
       return 'rejected';
     }
   }
-  button.onclick=()=>host?connect(area.value.trim()):answer(area.value.trim());
+  button.onclick=()=>{
+    const text=area.value.trim();
+    if(text.includes(SailBridge.prefix)){bridgeInvite(text.slice(text.indexOf(SailBridge.prefix)));return;}
+    if(host)connect(text);else answer(text);
+  };
   if(host)offer();
   else if(fragment)answer(fragment);
 }
@@ -923,7 +1048,8 @@ async function takeReply(fragment){
 function takeInvite(){
   const fragment=location.hash;
   const reply=fragment.startsWith(SailInvite.replyPrefix);
-  if(!reply&&!fragment.startsWith(SailInvite.prefix))return;
+  const bridge=fragment.startsWith(SailBridge.prefix);
+  if(!reply&&!bridge&&!fragment.startsWith(SailInvite.prefix))return;
   if(replyPage&&!reply){location.reload();return;}
   try{history.replaceState(history.state,'',location.href.split('#')[0]);}catch{ /* file: can limit History access */ }
   if(reply)return takeReply(fragment);
@@ -932,6 +1058,7 @@ function takeInvite(){
     return;
   }
   if(!$('yard').hidden)closeYard();
+  if(bridge){bridgeInvite(fragment);return;}
   if(supportsDuel())exchange(false,false,fragment);
 }
 

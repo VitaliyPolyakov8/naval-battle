@@ -130,16 +130,31 @@ const ReplyChannel=(()=>{
 
 class Passage {
   constructor(local,onOpen,onMessage,onDrop){
-    this.pc=new RTCPeerConnection({iceServers:local?[]:[{urls:'stun:stun.l.google.com:19302'}]});
+    this.local=local;
+    const urls=['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302'];
+    this.pc=new RTCPeerConnection({iceServers:local?[]:[{urls}]});
     this.onOpen=onOpen;this.onMessage=onMessage;this.onDrop=onDrop;
     this.pc.ondatachannel=e=>this.wire(e.channel);
     this.pc.onconnectionstatechange=()=>{
-      if(this.pc.connectionState==='failed')this.drop();
+      if(this.closed||this.pc.connectionState!=='failed')return;
+      // A caller can still be carrying the reply between browsers. In
+      // particular Chromium can report failed while ICE is disconnected.
+      if(this.open)this.drop();
+      else this.onTrouble?.();
+    };
+    this.pc.oniceconnectionstatechange=()=>{
+      if(this.closed)return;
+      if(this.flush&&['checking','connected','completed'].includes(this.pc.iceConnectionState))this.flush();
+      if(this.pc.iceConnectionState==='failed'&&!this.open)this.onTrouble?.();
     };
   }
   wire(ch){
     this.channel=ch;
-    ch.onopen=()=>{if(!this.closed){this.stopReplies();this.open=true;this.onOpen();}};
+    ch.onopen=()=>{
+      if(this.closed||this.open||ch.readyState!=='open')return;
+      this.stopReplies();this.clearTimers();this.open=true;this.onOpen();
+    };
+    if(ch.readyState==='open')queueMicrotask(ch.onopen);
     ch.onmessage=e=>{
       if(this.closed)return;
       try{
@@ -154,6 +169,23 @@ class Passage {
   send(data){
     if(this.closed||this.channel?.readyState!=='open'){this.drop();return false;}
     try{this.channel.send(JSON.stringify(data));return true;}catch{this.drop();return false;}
+  }
+  static routeInfo(sdp){
+    // UI sees only coarse capability flags. Never persist addresses or SDP.
+    let outside=false,any=false;
+    for(const line of sdp.split(/\r?\n/)){
+      if(!/^a=candidate:/i.test(line))continue;
+      const fields=line.trim().split(/\s+/),ip=fields[4]||'';
+      any=true;
+      if(fields[7]==='relay'){outside=true;continue;}
+      if(/^[23][a-f0-9]{3}:/i.test(ip))outside=true;
+      if(!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip))continue;
+      const [a,b]=ip.split('.').map(Number);
+      if(a===0||a===10||a===127||a>=224||a===169&&b===254||a===192&&b===168||
+        a===172&&b>=16&&b<=31||a===100&&b>=64&&b<=127)continue;
+      outside=true;
+    }
+    return !any?'none':outside?'external':'local';
   }
   static read(text,offer){
     const src=text.replace(/\s/g,'');
@@ -171,18 +203,20 @@ class Passage {
     if(pc.iceGatheringState!=='complete'){
       await new Promise(resolve=>{
         const complete=()=>{clearTimeout(timer);pc.onicegatheringstatechange=null;resolve();};
-        const timer=setTimeout(complete,5200);
+        const timer=setTimeout(complete,this.local?5200:10500);
         pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==='complete')complete();};
       });
     }
     if(this.closed)throw Error('closed');
     const sdp=pc.localDescription.sdp;
-    if(!sdp.includes('a=candidate:'))throw Error('noice');
+    this.ownRoute=Passage.routeInfo(sdp);
+    if(this.ownRoute==='none')throw Error('noice');
     return (desc.type==='offer'?'SAIL1-':'SAIL2-')+btoa(sdp);
   }
   async host(){this.wire(this.pc.createDataChannel('corsairs'));return this.prepare(await this.pc.createOffer());}
-  async join(text,waitForCopy=false){
+  async join(text,waitForCopy=true){
     const offer=Passage.read(text,true);
+    this.otherRoute=Passage.routeInfo(offer.sdp);
     if(waitForCopy){
       // Prepare the reply on page load. Hold remote addresses until the user
       // copies/shares it, so a link preview cannot initiate checks to a host.
@@ -196,14 +230,32 @@ class Passage {
     await this.pc.setRemoteDescription(offer);
     return this.prepare(await this.pc.createAnswer());
   }
-  async releaseAddresses(){
-    if(!this.addresses||this.closed)return;
+  releaseAddresses(delay=0){
+    if(this.closed||this.open)return;
+    if(this.flush){if(!delay)return this.flush();return;}
+    if(!this.addresses)return;
     const list=this.addresses;
     this.addresses=null;
-    const results=await Promise.allSettled(list.map(candidate=>this.pc.addIceCandidate({candidate,sdpMLineIndex:0})));
-    if(!this.closed&&results.every(r=>r.status==='rejected'))this.drop('Ссылка повреждена. Попроси новое приглашение.');
+    // Keep this receiver available while the host pastes the reply. A check
+    // from the host wakes it immediately, even during the short grace period.
+    this.flush=async()=>{
+      clearTimeout(this.releaseTimer);this.flush=null;
+      if(this.closed||this.open)return;
+      const results=await Promise.allSettled(list.map(candidate=>this.pc.addIceCandidate({candidate,sdpMLineIndex:0})));
+      if(!this.closed&&results.every(r=>r.status==='rejected'))this.drop('Ссылка повреждена. Попроси новое приглашение.');
+    };
+    if(!delay||this.local||this.pc.iceConnectionState!=='new')return this.flush();
+    this.releaseTimer=setTimeout(this.flush,delay);
   }
-  async accept(text){await this.pc.setRemoteDescription(Passage.read(text,false));}
+  async accept(text){
+    const answer=Passage.read(text,false);
+    await this.pc.setRemoteDescription(answer);
+    this.otherRoute=Passage.routeInfo(answer.sdp);
+  }
+  clearTimers(){
+    clearTimeout(this.releaseTimer);clearTimeout(this.waitTimer);
+    this.flush=null;this.onTrouble=null;this.addresses=null;
+  }
   stopReplies(){
     this.replies?.close();this.replies=null;this.acceptReply=null;
   }
@@ -213,8 +265,8 @@ class Passage {
   }
   close(){
     if(this.closed)return;
-    this.closed=true;this.stopReplies();this.clearReturn?.();
-    this.addresses=null;this.channel?.close();this.pc.close();
+    this.closed=true;this.stopReplies();this.clearReturn?.();this.clearTimers();
+    this.channel?.close();this.pc.close();
   }
 }
 if(typeof module!=='undefined'&&module.exports)module.exports={SailInvite,Passage,ReplyChannel};
