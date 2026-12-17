@@ -5236,7 +5236,8 @@ class Passage {
   }
   close(){
     if(this.closed)return;
-    this.closed=true;this.stopReplies();this.addresses=null;this.channel?.close();this.pc.close();
+    this.closed=true;this.stopReplies();this.clearReturn?.();
+    this.addresses=null;this.channel?.close();this.pc.close();
   }
 }
 if(typeof module!=='undefined'&&module.exports)module.exports={SailInvite,Passage,ReplyChannel};
@@ -6466,7 +6467,11 @@ function exchange(host,local,fragment=''){
         if(!active()||next.closed)return;
         next.replyId=id;
         next.acceptReply=connect;
-        next.replies=ReplyChannel.listen(id,connect);
+        next.replies=ReplyChannel.listen(id,async text=>{
+          const state=await connect(text);
+          if(state==='accepted')bringBackDuel(next,text.slice(-16));
+          return state;
+        });
         showLink(url);
         status.textContent='';
       }catch{
@@ -6544,18 +6549,77 @@ function exchange(host,local,fragment=''){
   else if(fragment)answer(fragment);
 }
 
-// The return tab is a courier. Don't start a second game, render a second
-// ocean or write settings here. A hash change inside a game keeps it intact.
+// Only the host that accepted this answer may request foreground focus.
+// Keep a visible tab marker if the browser leaves the messenger in front.
+function bringBackDuel(peer,receipt){
+  const title=document.title,started=performance.now();
+  const root=document.documentElement;
+  root.dataset.returnReceipt=receipt;
+  document.title='⚓ Дуэль · Красный корсар';
+  let retry;
+  function restore(){
+    clearTimeout(retry);
+    window.removeEventListener('focus',check);
+    document.removeEventListener('visibilitychange',check);
+    window.removeEventListener('pagehide',restore);
+    if(root.dataset.returnReceipt===receipt){
+      delete root.dataset.returnReceipt;
+      document.title=title;
+    }
+    peer.clearReturn=null;
+  }
+  function check(){
+    if(!document.hidden&&document.hasFocus())restore();
+  }
+  function request(){
+    try{window.focus();}catch{ /* The browser decides which tab to activate. */ }
+    check();
+  }
+  peer.clearReturn=restore;
+  window.addEventListener('focus',check);
+  document.addEventListener('visibilitychange',check);
+  window.addEventListener('pagehide',restore);
+  // Closing a tab may briefly reactivate its opener. Retry once after the
+  // acknowledgement, never after this page has been suspended in the background.
+  retry=setTimeout(()=>{
+    if(!peer.closed&&performance.now()-started<1200&&document.hidden)request();
+  },180);
+  request();
+}
+
+// Only a standalone answer page is disposable. A hash change in an existing
+// game must never close it, even when it also delivers a valid reply.
 const replyPage=location.hash.startsWith(SailInvite.replyPrefix);
+// Check on entry, before a corrected link can add a same-document history
+// entry. Some fresh tabs also have an initial blank page.
+const closeAfterReply=replyPage&&window.top===window&&(
+  history.length===1||(history.length===2&&!document.referrer&&
+    !window.opener&&window.navigation?.currentEntry?.index===0));
+function finishReply(receipt){
+  document.title='Ответ передан · Красный корсар';
+  // Some browser popups retain a reference to their opener. Never focus
+  // the chat or another match. Most external messengers set noopener.
+  try{
+    const source=window.opener;
+    if(window.top===window&&source&&!source.closed&&source.location.origin===location.origin&&
+       source.document.documentElement.dataset.returnReceipt===receipt)source.focus();
+  }catch{ /* Unrelated or cross-origin opener. */ }
+  if(closeAfterReply){
+    try{window.close();}catch{ /* Keep the fallback below. */ }
+  }
+  if(window.closed)return;
+  modal('Ответ передан','<p role="status">Игра получила ответ. Если браузер не переключил тебя автоматически, выбери вкладку <strong>⚓ Дуэль</strong>.</p>'+
+    '<p class="note">Эту страницу можно закрыть. Подключение уже идёт в игре.</p>',false,'check');
+}
 let delivery=0;
 async function takeReply(fragment){
   const attempt=++delivery;
   if(replyPage){
     modal('Ответ друга','<p role="status">Ищем вкладку с приглашением…</p>',false,'compass');
   }
-  let state;
+  let state,packet;
   try{
-    const packet=await SailInvite.envelope(fragment);
+    packet=await SailInvite.envelope(fragment);
     if(attempt!==delivery)return;
     state=task?.replyId===packet.id&&task.acceptReply?
       await task.acceptReply(fragment):await ReplyChannel.deliver(fragment,packet);
@@ -6567,12 +6631,7 @@ async function takeReply(fragment){
     else notify(message);
     return;
   }
-  if(state==='accepted'){
-    document.title='Ответ передан · Красный корсар';
-    modal('Ответ передан','<p role="status">Игра подключается. Вернись во вкладку, где ты создал приглашение. Эту вкладку можно закрыть.</p>',false,'check');
-    if(history.length===1&&window.top===window)window.close();
-    return;
-  }
+  if(state==='accepted')return finishReply(packet.receipt);
   if(state==='rejected'){
     modal('Проверь ссылку','<p role="alert">Ответ повреждён или не подходит к приглашению. Попроси друга ещё раз отправить ссылку целиком или код SAIL2.</p>',false,'flag');
     return;
