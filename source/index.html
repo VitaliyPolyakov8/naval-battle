@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#062238">
+  <title>Морской бой 3D · Красный корсар</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="voyage.css">
+</head>
+<body data-page="home">
+  <canvas id="ocean" aria-hidden="true"></canvas>
+  <div id="wash"></div>
+  <div id="still" aria-hidden="true"></div>
+  <div id="app">
+    <header>
+      <button id="leave" class="glass" hidden><i data-icon="left"></i><span>В порт</span></button>
+      <div id="mast" hidden>
+        <h2 id="heading"></h2>
+        <p id="subtitle"></p>
+      </div>
+      <div id="tools">
+        <button id="skyButton" class="round" title="Погода" aria-label="Погода" aria-expanded="false" aria-controls="forecast"><i data-icon="fair"></i></button>
+        <div id="forecast" class="glasspane" role="group" aria-label="Погода" hidden></div>
+        <button id="weather" class="round" title="Время суток"><i data-icon="sun"></i></button>
+        <button id="audio" class="round" title="Громкость" aria-expanded="false" aria-controls="mixer"><i data-icon="sound"></i></button>
+        <div id="mixer" class="glasspane" role="group" aria-label="Громкость звука" hidden></div>
+        <button id="help" class="round" title="Правила игры"><i data-icon="book"></i></button>
+        <button id="settings" class="round" title="Настройки"><i data-icon="settings"></i></button>
+        <button id="full" class="round" title="На весь экран"><i data-icon="full"></i></button>
+      </div>
+    </header>
+    <section id="home">
+      <div id="showpiece"></div>
+      <main class="port">
+        <button id="openProfile" title="Профиль, достижения и история боёв">
+          <span id="portrait" aria-hidden="true"></span>
+          <span id="identity"><b id="captainName"></b><small id="captainRank"></small></span>
+          <span class="purse"><i data-icon="coin"></i><b id="balance"></b></span>
+          <i data-icon="right"></i>
+        </button>
+        <div id="portDeck">
+          <h1 id="wordmark" aria-label="Морской бой"></h1>
+          <div class="legend">Красный корсар</div>
+          <nav aria-label="Режимы игры">
+            <button class="bar primary" id="resume" hidden><i data-icon="return"></i>Продолжить бой</button>
+            <button class="bar primary" id="solo"><i data-icon="swords"></i>Против компьютера</button>
+            <button class="bar" id="online"><i data-icon="globe"></i>С другом онлайн</button>
+            <button class="bar" id="local"><i data-icon="players"></i>На одном экране</button>
+          </nav>
+          <div class="portLinks">
+            <button id="shipyard"><i data-icon="anchor"></i>Верфь</button>
+            <button id="openLog"><i data-icon="book"></i>Мои бои</button>
+          </div>
+        </div>
+        <div id="yard" hidden>
+          <div class="yardHeading"><button id="exitYard"><i data-icon="left"></i>В порт</button><h2>Верфь</h2></div>
+          <div id="departments" class="tabs"></div>
+          <div id="wares"></div>
+          <button id="buy" class="bar primary"></button>
+          <p id="quote" role="status"></p>
+        </div>
+      </main>
+      <div class="shipnav">
+        <button class="round" id="prev" title="Предыдущий корабль"><i data-icon="left"></i></button>
+        <div><h3 id="modelName"></h3><span id="modelSize"></span></div>
+        <button class="round" id="next" title="Следующий корабль"><i data-icon="right"></i></button>
+      </div>
+      <div id="orbit"><i data-icon="orbit"></i> Потяни, чтобы осмотреть корабль</div>
+    </section>
+    <section id="dock" hidden>
+      <div id="place"></div>
+      <aside class="arrange">
+        <div id="dock-window"></div>
+        <div class="hull glasspane">
+          <button id="course" aria-label="Карта и правила боя"></button>
+          <h3 id="selected"></h3>
+          <p id="guide"></p>
+          <div class="pair">
+            <button id="spin" class="glass"><i data-icon="spin"></i>Повернуть</button>
+            <button id="shuffle" class="glass"><i data-icon="shuffle"></i>Случайно</button>
+          </div>
+          <div id="difficulty" class="seg" aria-label="Сложность">
+            <button data-level="0">Матрос</button><button data-level="1">Капитан</button><button data-level="2">Адмирал</button>
+          </div>
+          <button id="fight" class="bar primary">В бой!</button>
+        </div>
+      </aside>
+    </section>
+    <section id="battle" hidden>
+      <div id="mine"></div>
+      <div class="divider"><i data-icon="compass"></i></div>
+      <div id="enemy"></div>
+    </section>
+    <div id="foot" hidden>
+      <span id="last" aria-live="polite"></span>
+      <button class="glass" id="log"><i data-icon="book"></i>Журнал</button>
+    </div>
+    <section id="rangeUI" hidden>
+      <div id="bearings"><div id="cursor" hidden></div><div id="lock" hidden></div></div>
+      <div id="tallies">
+        <div id="ownScore"><i data-icon="ship"></i><div><strong>Ваш флот</strong><div class="fleetbar"></div></div><b>10</b></div>
+        <div id="rivalScore"><i data-icon="swords"></i><div><strong>Противник</strong><div class="fleetbar"></div></div><b>10</b></div>
+      </div>
+      <div id="shipInfo" hidden><button class="round" id="backOne" title="Предыдущий корабль"><i data-icon="left"></i></button><div><h3 id="fleetName"></h3><span id="fleetHint"></span></div><button class="round" id="forward" title="Следующий корабль"><i data-icon="right"></i></button></div>
+      <div id="broad">
+        <button id="byGuns"><i data-icon="target"></i>Карта</button>
+        <button id="lookDown"><i data-icon="compass"></i>Сверху</button>
+        <button id="watchFleet"><i data-icon="ship"></i>Мой флот</button>
+      </div>
+      <button id="skipHint" type="button" class="glass" aria-keyshortcuts="Space"><i data-icon="skip"></i>Пропустить<kbd>Пробел</kbd></button>
+    </section>
+    <section id="finale" hidden>
+      <div><p id="finalLine"></p><h2 id="fanfareTitle"></h2></div>
+      <button id="showResult" class="glass">К итогам<i data-icon="right"></i></button>
+    </section>
+    <div id="commands" hidden></div>
+    <div id="captainSpeak" role="status" hidden></div>
+    <div id="vfx"></div>
+    <div id="notice" role="status" hidden></div>
+  </div>
+  <dialog id="dialog" class="glasspane"></dialog>
+  <div id="loader"><i data-icon="compass"></i>Поднимаем паруса…</div>
+  <script src="vendor/three.min.js"></script>
+  <script src="src/brush.js"></script>
+  <script src="src/paintshop.js"></script>
+  <script src="src/life.js"></script>
+  <script src="src/corsair.js"></script>
+  <script src="src/rigging.js"></script>
+  <script src="src/sky.js"></script>
+  <script src="src/islands.js"></script>
+  <script src="src/coasts.js"></script>
+  <script src="src/lagoon.js"></script>
+  <script src="src/ocean.js"></script>
+  <script src="src/weather.js"></script>
+  <script src="src/ink.js"></script>
+  <script src="src/magic.js"></script>
+  <script src="src/salvo.js"></script>
+  <script src="src/theater.js"></script>
+  <script src="src/daylight.js"></script>
+  <script src="src/stage.js"></script>
+  <script src="src/rules.js"></script>
+  <script src="src/orders.js"></script>
+  <script src="src/audio.js"></script>
+  <script src="src/link.js"></script>
+  <script src="src/ui.js"></script>
+  <script src="src/captain.js"></script>
+  <script src="src/port.js"></script>
+  <script src="src/voyage.js"></script>
+  <script src="src/game.js"></script>
+</body>
+</html>
