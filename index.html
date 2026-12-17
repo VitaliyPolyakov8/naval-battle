@@ -769,6 +769,19 @@ dialog.results{
 .duelForm #receive p{text-align:left;margin:.5em 0}
 .duelForm #copyLink{font-size:clamp(16px,min(2.4vh,4.9vw),21px);padding-inline:1.25em;line-height:1.1}
 .duelForm #pasteReply{margin-bottom:.55em}
+.directNote{border-top:1px solid #e8ba7059;margin-top:1.04em;padding-top:.87em;text-align:center}
+.directNote strong{font:700 1.05em var(--display);color:var(--gold)}
+.directNote p{font-size:.92em;line-height:1.39;margin:.46em 0}
+#singleLink,#bridgeBack{margin-top:.44em}
+#bridgeForm #bridgeStatus{font-size:.94em;line-height:1.4;color:#ffdd93;margin:.72em 0}
+#bridgeForm #bridgeStatus:empty{display:none}
+#bridgeForm #bridgeOffer{margin-top:1em}
+#bridgeForm #bridgeOffer input{font-size:14px}
+.duelForm .routeInfo{font-size:.87em;font-weight:600;line-height:1.42;color:#b1dada;margin:.69em auto;text-align:center}
+.duelForm #startChecks{display:flex;margin:.27em auto;font-size:.92em}
+.duelForm #tryBridge{margin-top:.46em}
+.duelForm #status{min-height:0;white-space:normal}
+@media(max-height:710px){dialog:has(.duelMethods) .sign{display:none}.duelMethods p,.duelMethods .note{font-size:14px;line-height:1.3}}
 .duelForm #reply p{margin-bottom:1em}
 @media(max-width:500px){
   dialog:has(.duelForm){padding:23px 18px;font-size:14px}
@@ -5797,16 +5810,31 @@ const ReplyChannel=(()=>{
 
 class Passage {
   constructor(local,onOpen,onMessage,onDrop){
-    this.pc=new RTCPeerConnection({iceServers:local?[]:[{urls:'stun:stun.l.google.com:19302'}]});
+    this.local=local;
+    const urls=['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302'];
+    this.pc=new RTCPeerConnection({iceServers:local?[]:[{urls}]});
     this.onOpen=onOpen;this.onMessage=onMessage;this.onDrop=onDrop;
     this.pc.ondatachannel=e=>this.wire(e.channel);
     this.pc.onconnectionstatechange=()=>{
-      if(this.pc.connectionState==='failed')this.drop();
+      if(this.closed||this.pc.connectionState!=='failed')return;
+      // A caller can still be carrying the reply between browsers. In
+      // particular Chromium can report failed while ICE is disconnected.
+      if(this.open)this.drop();
+      else this.onTrouble?.();
+    };
+    this.pc.oniceconnectionstatechange=()=>{
+      if(this.closed)return;
+      if(this.flush&&['checking','connected','completed'].includes(this.pc.iceConnectionState))this.flush();
+      if(this.pc.iceConnectionState==='failed'&&!this.open)this.onTrouble?.();
     };
   }
   wire(ch){
     this.channel=ch;
-    ch.onopen=()=>{if(!this.closed){this.stopReplies();this.open=true;this.onOpen();}};
+    ch.onopen=()=>{
+      if(this.closed||this.open||ch.readyState!=='open')return;
+      this.stopReplies();this.clearTimers();this.open=true;this.onOpen();
+    };
+    if(ch.readyState==='open')queueMicrotask(ch.onopen);
     ch.onmessage=e=>{
       if(this.closed)return;
       try{
@@ -5821,6 +5849,23 @@ class Passage {
   send(data){
     if(this.closed||this.channel?.readyState!=='open'){this.drop();return false;}
     try{this.channel.send(JSON.stringify(data));return true;}catch{this.drop();return false;}
+  }
+  static routeInfo(sdp){
+    // UI sees only coarse capability flags. Never persist addresses or SDP.
+    let outside=false,any=false;
+    for(const line of sdp.split(/\r?\n/)){
+      if(!/^a=candidate:/i.test(line))continue;
+      const fields=line.trim().split(/\s+/),ip=fields[4]||'';
+      any=true;
+      if(fields[7]==='relay'){outside=true;continue;}
+      if(/^[23][a-f0-9]{3}:/i.test(ip))outside=true;
+      if(!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip))continue;
+      const [a,b]=ip.split('.').map(Number);
+      if(a===0||a===10||a===127||a>=224||a===169&&b===254||a===192&&b===168||
+        a===172&&b>=16&&b<=31||a===100&&b>=64&&b<=127)continue;
+      outside=true;
+    }
+    return !any?'none':outside?'external':'local';
   }
   static read(text,offer){
     const src=text.replace(/\s/g,'');
@@ -5838,18 +5883,20 @@ class Passage {
     if(pc.iceGatheringState!=='complete'){
       await new Promise(resolve=>{
         const complete=()=>{clearTimeout(timer);pc.onicegatheringstatechange=null;resolve();};
-        const timer=setTimeout(complete,5200);
+        const timer=setTimeout(complete,this.local?5200:10500);
         pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==='complete')complete();};
       });
     }
     if(this.closed)throw Error('closed');
     const sdp=pc.localDescription.sdp;
-    if(!sdp.includes('a=candidate:'))throw Error('noice');
+    this.ownRoute=Passage.routeInfo(sdp);
+    if(this.ownRoute==='none')throw Error('noice');
     return (desc.type==='offer'?'SAIL1-':'SAIL2-')+btoa(sdp);
   }
   async host(){this.wire(this.pc.createDataChannel('corsairs'));return this.prepare(await this.pc.createOffer());}
-  async join(text,waitForCopy=false){
+  async join(text,waitForCopy=true){
     const offer=Passage.read(text,true);
+    this.otherRoute=Passage.routeInfo(offer.sdp);
     if(waitForCopy){
       // Prepare the reply on page load. Hold remote addresses until the user
       // copies/shares it, so a link preview cannot initiate checks to a host.
@@ -5863,14 +5910,32 @@ class Passage {
     await this.pc.setRemoteDescription(offer);
     return this.prepare(await this.pc.createAnswer());
   }
-  async releaseAddresses(){
-    if(!this.addresses||this.closed)return;
+  releaseAddresses(delay=0){
+    if(this.closed||this.open)return;
+    if(this.flush){if(!delay)return this.flush();return;}
+    if(!this.addresses)return;
     const list=this.addresses;
     this.addresses=null;
-    const results=await Promise.allSettled(list.map(candidate=>this.pc.addIceCandidate({candidate,sdpMLineIndex:0})));
-    if(!this.closed&&results.every(r=>r.status==='rejected'))this.drop('Ссылка повреждена. Попроси новое приглашение.');
+    // Keep this receiver available while the host pastes the reply. A check
+    // from the host wakes it immediately, even during the short grace period.
+    this.flush=async()=>{
+      clearTimeout(this.releaseTimer);this.flush=null;
+      if(this.closed||this.open)return;
+      const results=await Promise.allSettled(list.map(candidate=>this.pc.addIceCandidate({candidate,sdpMLineIndex:0})));
+      if(!this.closed&&results.every(r=>r.status==='rejected'))this.drop('Ссылка повреждена. Попроси новое приглашение.');
+    };
+    if(!delay||this.local||this.pc.iceConnectionState!=='new')return this.flush();
+    this.releaseTimer=setTimeout(this.flush,delay);
   }
-  async accept(text){await this.pc.setRemoteDescription(Passage.read(text,false));}
+  async accept(text){
+    const answer=Passage.read(text,false);
+    await this.pc.setRemoteDescription(answer);
+    this.otherRoute=Passage.routeInfo(answer.sdp);
+  }
+  clearTimers(){
+    clearTimeout(this.releaseTimer);clearTimeout(this.waitTimer);
+    this.flush=null;this.onTrouble=null;this.addresses=null;
+  }
   stopReplies(){
     this.replies?.close();this.replies=null;this.acceptReply=null;
   }
@@ -5880,11 +5945,198 @@ class Passage {
   }
   close(){
     if(this.closed)return;
-    this.closed=true;this.stopReplies();this.clearReturn?.();
-    this.addresses=null;this.channel?.close();this.pc.close();
+    this.closed=true;this.stopReplies();this.clearReturn?.();this.clearTimers();
+    this.channel?.close();this.pc.close();
   }
 }
 if(typeof module!=='undefined'&&module.exports)module.exports={SailInvite,Passage,ReplyChannel};
+
+</script>
+  <script>
+'use strict';
+// A separate, opt-in transport for networks that block peer-to-peer traffic.
+// The relay sees a random channel and sealed envelopes. Neither the invitation
+// fragment nor the key, profile, WebRTC details or debug logs are posted.
+const SailBridge=(()=>{
+  const prefix='#cove=',version='corsairs/cove/1/',encoder=new TextEncoder(),decoder=new TextDecoder();
+  const encode=bytes=>btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
+  const decode=s=>Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
+  const random=n=>crypto.getRandomValues(new Uint8Array(n));
+  const nonce=id=>typeof id==='string'&&/^[A-Za-z0-9_-]{22}$/.test(id);
+  async function room(fragment){
+    let secret;
+    if(fragment===undefined)secret=encode(random(32));
+    else{
+      const match=/^#cove=1\.([a-zA-Z0-9_-]{43})\.([0-9a-f]{16})$/.exec(fragment);
+      if(!match)throw Error('invite');
+      secret=match[1];
+    }
+    const route=new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(version+'room/'+secret)));
+    const hex=Array.from(route,n=>n.toString(16).padStart(2,'0')).join('');
+    const code=prefix+'1.'+secret+'.'+hex.slice(0,16);
+    if(fragment!==undefined&&code!==fragment)throw Error('invite');
+    const master=await crypto.subtle.importKey('raw',decode(secret),'HKDF',false,['deriveKey']);
+    const keys=await Promise.all([0,1].map(side=>crypto.subtle.deriveKey(
+      {name:'HKDF',hash:'SHA-256',salt:route,info:encoder.encode(version+'seat/'+side)},
+      master,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])));
+    const aad=encoder.encode(version+hex);
+    const cipher=iv=>({name:'AES-GCM',iv,additionalData:aad});
+    return {
+      code,channel:hex.slice(16),
+      async seal(seat,message){
+        const iv=random(12);
+        const box=await crypto.subtle.encrypt(cipher(iv),keys[seat],encoder.encode(JSON.stringify(message)));
+        return encode(new Uint8Array([...iv,...new Uint8Array(box)]));
+      },
+      async unpack(seat,text){
+        if(typeof text!=='string'||text.length<40||text.length>6400||!/^[a-zA-Z0-9_-]+$/.test(text))throw Error('packet');
+        const data=decode(text);
+        const plain=await crypto.subtle.decrypt(cipher(data.subarray(0,12)),keys[1-seat],data.subarray(12));
+        return JSON.parse(decoder.decode(plain));
+      }
+    };
+  }
+  // An authenticated challenge binds this particular pair of tabs. A fresh
+  // tab gets a fresh nonce, even if a friend opens an old invitation.
+  class Channel{
+    constructor(room,seat,onOpen,onMessage,onDrop,status){
+      this.room=room;this.seat=seat;this.onOpen=onOpen;this.onMessage=onMessage;
+      this.onDrop=onDrop;this.status=status;this.me=encode(random(16));
+      this.outbound=Promise.resolve();this.inbound=Promise.resolve();this.buffer=new Map();
+      this.open=false;this.closed=false;this.other='';this.sent=0;this.got=0;
+      this.retries=0;this.lost=0;this.pending=0;
+    }
+    start(){
+      if(this.closed)return;
+      this.nextHello=0;this.nextPing=0;this.nextSend=0;
+      let ws;
+      try{ws=this.socket=new WebSocket('wss://itty.ws/c/'+this.room.channel);}
+      catch{this.drop('Ретранслятор недоступен. Проверь подключение.');return;}
+      this.deadline=setTimeout(()=>{if(ws.readyState!==1)ws.close();},11000);
+      ws.onopen=()=>{
+        if(this.closed||this.socket!==ws)return;
+        clearTimeout(this.deadline);
+        this.status(this.open?'sync':'online');
+        if(this.open)this.post('ping');
+        this.tick();
+        this.timer=setInterval(()=>this.tick(),1500);
+      };
+      ws.onmessage=e=>{
+        if(this.closed||this.socket!==ws||typeof e.data!=='string'||e.data.length>8600||this.pending>=48)return;
+        let value;
+        try{value=JSON.parse(e.data)?.message;}catch{return;}
+        if(typeof value!=='string')return;
+        this.pending++;
+        this.inbound=this.inbound.then(async()=>{
+          if(this.closed||this.socket!==ws)return;
+          let msg;
+          try{msg=await this.room.unpack(this.seat,value);}catch{return;}
+          if(!this.closed&&this.socket===ws)this.receive(msg);
+        }).catch(()=>this.drop('Ошибка при получении хода.')).finally(()=>this.pending--);
+      };
+      ws.onclose=()=>{
+        if(this.closed||this.socket!==ws)return;
+        clearTimeout(this.deadline);clearInterval(this.timer);
+        if(!this.lost)this.lost=Date.now();
+        if(++this.retries>4||Date.now()-this.lost>55000){
+          this.drop('Нет связи с ретранслятором. Проверь сеть и создай новое приглашение.');return;
+        }
+        this.status('retry');
+        this.retry=setTimeout(()=>this.start(),Math.min(8000,this.retries*1600));
+      };
+    }
+    post(type,to=this.other,n=0,data=null){
+      if(this.closed||this.socket?.readyState!==1)return;
+      const ws=this.socket;
+      const packet={type,from:this.me,to,n,ack:this.got,data};
+      this.outbound=this.outbound.then(async()=>{
+        if(this.closed||this.socket!==ws||ws.readyState!==1)return;
+        const text=await this.room.seal(this.seat,packet);
+        if(!this.closed&&this.socket===ws&&ws.readyState===1)ws.send(JSON.stringify(text));
+      }).catch(()=>{if(!this.closed&&this.socket===ws)ws.close();});
+    }
+    tick(){
+      const now=Date.now();
+      if(this.closed||this.socket?.readyState!==1)return;
+      if(!this.open){
+        if(this.seat&&now>=this.nextHello){
+          this.post('knock','');this.nextHello=now+2700;
+        }
+        return;
+      }
+      if(now-this.lastSeen>90000){this.drop('Друг не отвечает. Откройте новую дуэль.');return;}
+      if(now>=this.nextPing){this.post('ping');this.nextPing=now+12000;}
+      if(this.buffer.size&&now>=this.nextSend){
+        for(const [id,data] of this.buffer)this.post('move',this.other,id,data);
+        this.nextSend=now+3200;
+      }
+    }
+    receive(m){
+      if(!m||!nonce(m.from)||m.from===this.me)return;
+      if(!this.seat&&m.type==='knock'&&m.to===''){
+        this.post(this.other&&this.other!==m.from?'taken':'challenge',m.from);
+        return;
+      }
+      if(m.to!==this.me)return;
+      if(this.seat&&!this.open&&m.type==='taken'){
+        this.drop('В этой дуэли уже два игрока. Попроси новое приглашение.');return;
+      }
+      if(this.other&&m.from!==this.other)return;
+      if(this.seat&&m.type==='challenge'){
+        this.other=m.from;this.post('ready');return;
+      }
+      if(!this.seat&&m.type==='ready'){
+        this.other=m.from;this.post('welcome');
+      }
+      if(!this.open){
+        if(!this.other||m.type!==(this.seat?'welcome':'ready'))return;
+        this.open=true;this.lastSeen=Date.now();this.nextPing=this.lastSeen+11000;
+        this.onOpen();if(this.closed)return;
+      }
+      if(m.from!==this.other)return;
+      this.lastSeen=Date.now();
+      if(this.lost){this.status('back');this.lost=0;this.retries=0;}
+      if(m.type==='bye'){this.drop('Соперник закрыл дуэль.');return;}
+      if(Number.isSafeInteger(m.ack)&&m.ack>=0&&m.ack<=this.sent)
+        for(const n of this.buffer.keys())if(n<=m.ack)this.buffer.delete(n);
+      if(m.type==='ping')this.post('ack');
+      if(m.type!=='move')return;
+      // Cumulative ACK + bounded resend. Duplicates and reordered packets
+      // cannot advance the game twice. Missing turns remain in the outbox.
+      if(m.n===this.got+1&&m.data&&typeof m.data==='object'&&JSON.stringify(m.data).length<=2500){
+        this.got++;this.onMessage(m.data);
+      }
+      this.post('ack');
+    }
+    send(data){
+      if(!this.open||this.closed)return false;
+      if(this.buffer.size>=32){this.drop('Соперник не подтверждает ходы.');return false;}
+      const n=++this.sent;
+      const snapshot=JSON.parse(JSON.stringify(data));
+      if(!this.buffer.size)this.nextSend=Date.now()+3200;
+      this.buffer.set(n,snapshot);this.post('move',this.other,n,snapshot);return true;
+    }
+    drop(reason){
+      if(this.closed)return;
+      this.close(false);this.onDrop(reason);
+    }
+    close(sayBye=true){
+      if(this.closed)return;
+      this.closed=true;clearTimeout(this.retry);clearTimeout(this.deadline);clearInterval(this.timer);
+      this.buffer.clear();
+      const ws=this.socket;
+      if(!ws)return;
+      if(sayBye&&this.open&&ws.readyState===1){
+        this.room.seal(this.seat,{type:'bye',from:this.me,to:this.other}).then(text=>{
+          if(ws.readyState===1)ws.send(JSON.stringify(text));
+        }).catch(()=>{}).finally(()=>ws.close());
+      }else ws.close();
+    }
+  }
+  return {prefix,room,Channel};
+})();
+if(typeof module!=='undefined'&&module.exports)module.exports=SailBridge;
+
 
 </script>
   <script>
@@ -7260,15 +7512,96 @@ function supportsDuel(){
   modal('Дуэль недоступна','<p>Для прямой связи нужен браузер с поддержкой WebRTC. Попробуй Chrome или Edge.</p>');
   return false;
 }
+function bridgeInvite(fragment){
+  if(task&&!task.open){task.close();task=null;}
+  const host=fragment===undefined;
+  const policy='Браузер зашифрует ходы перед отправкой. Бесплатный ретранслятор itty-sockets увидит IP участников и время обмена. Ключ остаётся в ссылке. Отправляй её только другу.';
+  const how=host?'Создай одну ссылку и отправь её другу. Оставь вкладку открытой. Ответный код не понадобится.':'Друг пригласил тебя в дуэль. После входа вы сразу перейдёте к расстановке кораблей.';
+  const share=host&&typeof navigator.share==='function'?'<button id="bridgeShare" class="sendInvite">'+badge('load')+'Поделиться</button>':'';
+  modal('По одной ссылке','<div class="duelForm" id="bridgeForm"><p>'+how+'</p>'+
+    '<div class="directNote"><strong>Через ретранслятор</strong><p>'+policy+'</p></div>'+
+    '<button id="bridgeStart" class="bar primary" disabled>'+(host?'Создать ссылку':'Войти в дуэль')+'</button>'+
+    (host?'<div id="bridgeOffer" hidden><input readonly id="bridgeLink" autocomplete="off" spellcheck="false" aria-label="Ссылка на дуэль">'+
+    '<button class="bar primary" id="bridgeCopy">Скопировать ссылку</button><div class="inviteActions">'+share+'</div></div>':'')+
+    '<p role="status" id="bridgeStatus"></p><button id="bridgeBack" class="bar">Другие способы</button></div>',true,'globe');
+  const status=$('bridgeStatus'),start=$('bridgeStart'),field=$('bridgeLink'),copy=$('bridgeCopy');
+  const active=()=>dialog.open&&status.isConnected;
+  $('bridgeBack').onclick=()=>{hide();invite();};
+  if(!window.WebSocket||!globalThis.crypto?.subtle){
+    status.textContent='Для этого способа нужен современный браузер. Открой игру по HTTPS в Chrome или Edge.';return;
+  }
+  let room;
+  if(host)start.disabled=false;
+  else SailBridge.room(fragment).then(v=>{
+    if(active()){room=v;start.disabled=false;}
+  }).catch(()=>{if(active())status.textContent='Ссылка повреждена. Попроси друга отправить её целиком.';});
+  if(host){
+    field.onclick=()=>field.select();
+    copy.onclick=async()=>{
+      const ok=await copyField(field);
+      if(!active())return;
+      copy.textContent=ok?'Ссылка скопирована':'Скопировать ссылку';
+      status.textContent=ok?'Ждём друга. Его браузер покажет кнопку «Войти в дуэль».':'Скопируй выделенный текст вручную.';
+    };
+    if($('bridgeShare'))$('bridgeShare').onclick=async()=>{
+      try{await navigator.share({url:field.value});}
+      catch(e){if(active()&&e.name!=='AbortError')status.textContent='Скопируй ссылку и отправь её вручную.';}
+    };
+  }
+  start.onclick=async()=>{
+    start.disabled=true;status.textContent='Подключаемся к ретранслятору…';
+    try{if(host)room=await SailBridge.room();}
+    catch{if(active()){status.textContent='Не удалось создать защищённую ссылку.';start.disabled=false;}return;}
+    if(!active())return;
+    messages.length=0;
+    const next=new SailBridge.Channel(room,host?0:1,()=>{
+      if(task!==next||!active()){next.close();return;}
+      link=next;task=null;begin('net',0,host?0:1);pump();
+    },data=>{
+      if(link!==next)return;
+      if(messages.length>8)throw Error();
+      messages.push(data);pump();
+    },reason=>{
+      if(link===next){connectDrop(reason);return;}
+      if(task!==next||!active())return;
+      task=null;start.disabled=start.hidden=false;
+      if(host){$('bridgeOffer').hidden=true;field.value='';}
+      status.textContent=reason;
+    },state=>{
+      if(link===next){
+        if(state==='retry')notify('Восстанавливаем связь с другом…');
+        if(state==='back')notify('Связь восстановлена');
+        return;
+      }
+      if(task!==next||!active())return;
+      if(state==='retry'){status.textContent='Связь нестабильна. Повторяем подключение…';return;}
+      if(state!=='online')return;
+      if(host){
+        start.hidden=true;$('bridgeOffer').hidden=false;
+        field.value=SailInvite.base()+'?v=13'+room.code;
+        status.textContent='Ждём, пока друг откроет ссылку.';
+      }else status.textContent='Ищем создателя дуэли. Его вкладка должна быть открыта.';
+    });
+    task=next;next.start();
+    setTimeout(()=>{
+      if(task===next&&active()&&!host&&!next.open)
+        status.textContent='Пока нет ответа. Убедитесь, что у друга открыта именно эта дуэль. Если он создал новую, нужна новая ссылка.';
+    },17000);
+  };
+}
+
 function invite(){
-  if(!supportsDuel())return;
+  if(!window.RTCPeerConnection){bridgeInvite();$('bridgeBack').textContent='В порт';$('bridgeBack').onclick=hide;return;}
   const offline=location.protocol==='file:';
-  modal('Дуэль с другом','<p>'+(offline?'В файле ответ можно вставить вручную. Для автоматического подключения <a class="duelHome" href="'+SailInvite.base()+'" target="_blank" rel="noopener noreferrer">открой игру на сайте</a>.':
+  modal('Дуэль с другом','<div class="duelMethods"><p>'+(offline?'В файле ответ можно вставить вручную. Для автоматического подключения <a class="duelHome" href="'+SailInvite.base()+'" target="_blank" rel="noopener noreferrer">открой игру на сайте</a>.':
     'Отправь другу приглашение. Он пришлёт ссылку в ответ. Открой её в этом же браузере, и игра подключится сама.')+'</p>'+
     '<div class="seg"><button id="internet" class="chosen">Интернет</button><button id="lan">Одна сеть Wi-Fi</button></div>'+
     '<p class="note" id="privacy"></p>'+
     '<button class="bar primary" id="host">Создать приглашение</button>'+
-    '<button class="bar" id="join">Ввести приглашение</button>',true,'globe');
+    '<button class="bar" id="join">Ввести приглашение</button>'+
+    '<div class="directNote"><strong>Не получается соединиться?</strong><p>Для разных домашних сетей есть запасной способ с шифрованием через itty-sockets.</p>'+
+    '<button class="bar" id="singleLink">По одной ссылке</button></div></div>',true,'globe');
+  $('singleLink').onclick=()=>bridgeInvite();
   let local=false;
   function select(v){
     local=v;
@@ -7307,11 +7640,12 @@ function exchange(host,local,fragment=''){
     '<details id="pasteReply"><summary>Вставить ссылку или код</summary>'+input+'</details></div>';
   const guestView='<div id="enterOffer"'+(fragment?' hidden':'')+'><p>Вставь приглашение от друга.</p>'+input+'</div>'+
     '<div id="reply" hidden><p id="howReply">Отправь эту ссылку другу. Когда он её откроет, вы перейдёте к расстановке флота.</p>'+
-    shareLink+manual+'</div>';
+    shareLink+manual+'<button id="startChecks" class="sendInvite">Друг уже ввёл ответ</button></div>';
   modal(host?'Приглашение':'Ответ другу',
     '<div class="duelForm"><div class="duelMode" id="duelMode">'+(fragment?'Приглашение на дуэль':localName())+'</div>'+
-    (host?hostView:guestView)+'<p id="status" role="status" aria-live="polite"></p>'+safety+
-    '<button class="bar" id="restartInvite" hidden>Создать заново</button></div>');
+    (host?hostView:guestView)+'<p class="routeInfo" id="routeInfo" hidden></p><p id="status" role="status" aria-live="polite"></p>'+
+    '<button class="bar primary" id="tryBridge" hidden>По одной ссылке</button>'+
+    '<button class="bar" id="restartInvite" hidden>Создать заново</button>'+safety+'</div>');
   const status=$('status'),button=$('confirmCode'),area=$('incoming'),code=$('code');
   const copy=$('copy'),copyLink=$('copyLink'),field=$('inviteLink'),shareButton=$('shareInvite');
   const active=()=>dialog.open&&status.isConnected;
@@ -7325,11 +7659,17 @@ function exchange(host,local,fragment=''){
     },data=>{
       if(messages.length>5)throw Error();
       messages.push(data);if(next===link)pump();
-    },reason=>{if(task===next||link===next)connectDrop(reason);});
+    },reason=>{
+      if(link===next)connectDrop(reason);
+      else if(task===next&&active())trouble(next,reason);
+    });
+    next.onTrouble=()=>{if(task===next&&active()&&(!host||next.otherRoute))trouble(next);};
     peer=task=next;
     return next;
   }
-  const release=()=>{if(!host)peer?.releaseAddresses();};
+  const release=()=>startGuest();
+  if(!host)$('startChecks').onclick=()=>startGuest(true);
+  $('tryBridge').onclick=()=>bridgeInvite();
   code.oncopy=field.oncopy=release;
   function sent(source){
     if(!active())return;
@@ -7372,14 +7712,47 @@ function exchange(host,local,fragment=''){
     button.disabled=host&&!code.value;
     if(host&&button.disabled)$('restartInvite').hidden=false;
   }
-  function timed(next){
-    setTimeout(()=>{
-      if(task===next&&active()&&!next.open){
-        status.textContent='Нет связи. Проверьте, что открыты обе вкладки. Если сеть блокирует прямое соединение, попробуйте другой Wi-Fi.';
-        $('restartInvite').hidden=false;
-      }
-    },24000);
+  function routeSummary(next){
+    const labels={local:'локальный',external:'внешний',none:'нет'};
+    if(!active()||!next?.ownRoute||local)return;
+    $('routeInfo').hidden=false;
+    $('routeInfo').textContent='Ваш адрес · '+labels[next.ownRoute]+(next.otherRoute?'     /     Друг · '+labels[next.otherRoute]:'');
   }
+  function trouble(next,detail){
+    if(peer!==next||!active()||next.open)return;
+    routeSummary(next);
+    const onlyLocal=!local&&next.ownRoute==='local'&&next.otherRoute==='local';
+    const reason=onlyLocal?'Оба браузера нашли только локальные адреса. Они подходят для одной сети.':
+      local?'Проверь, что оба устройства в одной сети Wi-Fi без изоляции клиентов.':
+      next.ownRoute==='local'?'Браузер нашёл только локальный адрес. Попробуй другую сеть или отключи VPN.':
+      next.otherRoute==='local'?'Браузер друга нашёл только локальный адрес. Прямое соединение может быть недоступно.':
+      'Прямой канал не открылся. Такое бывает за двумя домашними роутерами.';
+    const received=host&&next.otherRoute?'Ответный код принят. ':'';
+    status.textContent=received+(detail||reason)+(local?'':' Для игры через разные сети один из вас может создать дуэль по одной ссылке.');
+    $('restartInvite').hidden=false;$('tryBridge').hidden=local;
+    if(next.closed){
+      button.disabled=copy.disabled=copyLink.disabled=true;
+      if(shareButton)shareButton.disabled=true;
+      if($('startChecks'))$('startChecks').hidden=true;
+    }
+  }
+  function timed(next){
+    if(!active()||next.closed||next.open||next.waitTimer)return;
+    next.waitTimer=setTimeout(()=>{
+      if(task===next&&active()&&!next.open){
+        if(!host&&next.pc.iceConnectionState==='connected')
+          status.textContent='Есть прямой маршрут. Ждём, пока друг примет ответ. Оставь вкладку открытой.';
+        else trouble(next);
+      }
+    },host?24000:32000);
+  }
+  function startGuest(now=false){
+    if(host||!active()||!peer||peer.closed||peer.open)return;
+    // Do not race the person carrying a code across two home networks.
+    peer.releaseAddresses(now?0:8000);timed(peer);
+    if(now){$('startChecks').hidden=true;status.textContent='Проверяем прямое подключение…';}
+  }
+
   $('restartInvite').onclick=()=>{hide();exchange(host,local);};
   function showLink(url){
     field.value=url;copyLink.disabled=false;if(shareButton)shareButton.disabled=false;
@@ -7394,7 +7767,7 @@ function exchange(host,local,fragment=''){
     try{
       const next=create(),value=await next.host();
       if(!active()||next.closed)return;
-      code.value=value;
+      code.value=value;routeSummary(next);
       try{
         const [url,id]=await Promise.all([SailInvite.create(value,local),SailInvite.route(value)]);
         if(!active()||next.closed)return;
@@ -7434,9 +7807,9 @@ function exchange(host,local,fragment=''){
         $('duelMode').textContent=localName();
       }
       Passage.read(token,true);
-      const next=create(),value=await next.join(token,viaLink);
+      const next=create(),value=await next.join(token,true);
       if(!active()||next.closed)return;
-      code.value=value;copy.disabled=false;
+      code.value=value;copy.disabled=false;routeSummary(next);
       if(viaLink){
         try{
           const url=await SailInvite.reply(token,value);
@@ -7464,7 +7837,7 @@ function exchange(host,local,fragment=''){
       if(!active()||peer.closed||task!==peer)return;
       await peer.accept(answer);
       if(peer.closed)return;
-      timed(peer);
+      timed(peer);routeSummary(peer);
       if(active()){
         status.textContent='Ответ получен. Устанавливаем соединение…';
         $('pasteReply').open=false;
@@ -7477,7 +7850,11 @@ function exchange(host,local,fragment=''){
       return 'rejected';
     }
   }
-  button.onclick=()=>host?connect(area.value.trim()):answer(area.value.trim());
+  button.onclick=()=>{
+    const text=area.value.trim();
+    if(text.includes(SailBridge.prefix)){bridgeInvite(text.slice(text.indexOf(SailBridge.prefix)));return;}
+    if(host)connect(text);else answer(text);
+  };
   if(host)offer();
   else if(fragment)answer(fragment);
 }
@@ -7581,7 +7958,8 @@ async function takeReply(fragment){
 function takeInvite(){
   const fragment=location.hash;
   const reply=fragment.startsWith(SailInvite.replyPrefix);
-  if(!reply&&!fragment.startsWith(SailInvite.prefix))return;
+  const bridge=fragment.startsWith(SailBridge.prefix);
+  if(!reply&&!bridge&&!fragment.startsWith(SailInvite.prefix))return;
   if(replyPage&&!reply){location.reload();return;}
   try{history.replaceState(history.state,'',location.href.split('#')[0]);}catch{ /* file: can limit History access */ }
   if(reply)return takeReply(fragment);
@@ -7590,6 +7968,7 @@ function takeInvite(){
     return;
   }
   if(!$('yard').hidden)closeYard();
+  if(bridge){bridgeInvite(fragment);return;}
   if(supportsDuel())exchange(false,false,fragment);
 }
 
