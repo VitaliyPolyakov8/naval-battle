@@ -739,6 +739,9 @@ dialog.results{
 
 
 /* Private invitation and two-step WebRTC handshake */
+.duelHome{color:var(--gold);text-underline-offset:.18em}
+.replyPage #ocean,.replyPage #wash{display:none}
+.replyPage dialog::backdrop{background:radial-gradient(ellipse at 50% 20%,#107586,#063956 48%,#03192f 92%);backdrop-filter:none}
 .duelForm .duelMode{text-align:center;font-weight:600;letter-spacing:.03em;color:#a8d1d6;margin:-.35em 0 1.1em;font-size:.92em}
 .inviteStep{display:flex;align-items:center;gap:.56em;margin:1.04em 0 .58em;font:700 1.09em var(--display)}
 .inviteStep span{display:inline-grid;place-items:center;flex:none;width:1.6em;height:1.6em;background:#f9d793;color:#19354a;border-radius:50%}
@@ -762,6 +765,10 @@ dialog.results{
 .sendInvite i{width:1.15em;height:1.15em}
 .duelForm .privateInvite{margin-bottom:0;font-size:.84em}
 .duelForm #status{font-size:.92em;line-height:1.3}
+.duelForm #status:empty{display:none}
+.duelForm #receive p{text-align:left;margin:.5em 0}
+.duelForm #copyLink{font-size:clamp(16px,min(2.4vh,4.9vw),21px);padding-inline:1.25em;line-height:1.1}
+.duelForm #pasteReply{margin-bottom:.55em}
 .duelForm #reply p{margin-bottom:1em}
 @media(max-width:500px){
   dialog:has(.duelForm){padding:23px 18px;font-size:14px}
@@ -5017,17 +5024,21 @@ const Bells=(()=>{
 'use strict';
 // Manual SDP signalling. Only the two players exchange game messages.
 // No name or room directory. STUN is optional and is never called for local play.
-// A fragment transports a single offer. The checksum catches truncated messages,
-// not forged offers. The recipient should only trust invitations from friends.
+// Both directions travel in URL fragments. The public checksum catches
+// truncation. An answer is additionally bound to the exact original offer.
 const SailInvite=(()=>{
-  const prefix='#duel=',home='https://vitaliypolyakov8.github.io/naval-battle/';
+  const prefix='#duel=',replyPrefix='#reply=',home='https://vitaliypolyakov8.github.io/naval-battle/';
+  // Never send the local file path, a previous fragment or a query string.
+  const base=()=>location.protocol==='https:'&&location.hostname.endsWith('.github.io')?
+    location.origin+location.pathname:home;
   const toBytes=str=>Uint8Array.from(str,c=>c.charCodeAt(0));
   const bin=bytes=>String.fromCharCode(...bytes);
   const encode=bytes=>btoa(bin(bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
   const decode=txt=>toBytes(atob(txt.replace(/-/g,'+').replace(/_/g,'/')));
-  async function check(txt){
-    const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(txt));
-    return Array.from(new Uint8Array(bytes,0,8),n=>n.toString(16).padStart(2,'0')).join('');
+  const utf8=str=>new TextEncoder().encode(str);
+  const digest=str=>crypto.subtle.digest('SHA-256',utf8(str));
+  async function check(txt,size=8){
+    return Array.from(new Uint8Array(await digest(txt),0,size),n=>n.toString(16).padStart(2,'0')).join('');
   }
   async function transform(bytes,stream){
     const reader=new Blob([bytes]).stream().pipeThrough(stream).getReader();
@@ -5041,8 +5052,8 @@ const SailInvite=(()=>{
     }
     return result.subarray(0,used);
   }
-  async function create(code,local){
-    const sdp=toBytes(Passage.read(code,true).sdp);
+  async function pack(code,offer){
+    const sdp=toBytes(Passage.read(code,offer).sdp);
     let bytes=sdp;
     if(typeof CompressionStream==='function'){
       try{
@@ -5050,26 +5061,94 @@ const SailInvite=(()=>{
         if(zipped.length<sdp.length)bytes=zipped;
       }catch{ /* The plain variant works on older browsers. */ }
     }
-    const tag='1'+(local?'l':'i')+(bytes===sdp?'r':'z')+'.'+encode(bytes);
-    // Never share a file path, an existing query string or a localhost URL.
-    const base=location.protocol==='https:'&&location.hostname.endsWith('.github.io')?
-      location.origin+location.pathname:home;
-    return base+prefix+tag+'.'+await check(tag);
+    return {format:bytes===sdp?'r':'z',bytes};
+  }
+  async function unpack(data,format,offer){
+    if(format==='z'){
+      if(typeof DecompressionStream!=='function')throw Error('unsupported');
+      data=await transform(data,new DecompressionStream('deflate'));
+    }
+    const code=(offer?'SAIL1-':'SAIL2-')+btoa(bin(data));
+    Passage.read(code,offer);
+    return code;
+  }
+  async function create(code,local){
+    const {format,bytes}=await pack(code,true);
+    const tag='1'+(local?'l':'i')+format+'.'+encode(bytes);
+    return base()+prefix+tag+'.'+await check(tag);
   }
   async function read(text){
     if(text.length>55000)throw Error('size');
     const match=/^(?:https?:\/\/[^#\s]+)?#duel=(1([il])([rz])\.([A-Za-z0-9_-]{1,50000}))\.([0-9a-f]{16})$/.exec(text.trim());
     if(!match||!globalThis.crypto?.subtle||await check(match[1])!==match[5])throw Error('fragment');
-    let data=decode(match[4]);
-    if(match[3]==='z'){
-      if(typeof DecompressionStream!=='function')throw Error('unsupported');
-      data=await transform(data,new DecompressionStream('deflate'));
-    }
-    const code='SAIL1-'+btoa(bin(data));
-    Passage.read(code,true);
-    return {code,local:match[2]==='l'};
+    return {code:await unpack(decode(match[4]),match[3],true),local:match[2]==='l'};
   }
-  return {prefix,create,read};
+  // Offers contain fresh random ICE credentials. Derive separate values for
+  // routing and encryption. Anyone with the invitation can answer it.
+  const route=offer=>check('corsairs/route/1/'+Passage.read(offer,true).sdp,16);
+  async function key(offer){
+    const bytes=await digest('corsairs/answer/1/'+Passage.read(offer,true).sdp);
+    return crypto.subtle.importKey('raw',bytes,'AES-GCM',false,['encrypt','decrypt']);
+  }
+  const cipher=(iv,header)=>({name:'AES-GCM',iv,additionalData:utf8(header)});
+  async function reply(offer,answer){
+    const {format,bytes}=await pack(answer,false);
+    const header='1'+format+'.'+await route(offer);
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const sealed=await crypto.subtle.encrypt(cipher(iv,header),await key(offer),bytes);
+    const data=new Uint8Array(12+sealed.byteLength);
+    data.set(iv);data.set(new Uint8Array(sealed),12);
+    const tag=header+'.'+encode(data);
+    return base()+replyPrefix+tag+'.'+await check(tag);
+  }
+  async function envelope(text){
+    if(typeof text!=='string'||text.length>55000)throw Error('size');
+    const m=/^(?:https?:\/\/[^#\s]+)?#reply=((1([rz])\.([0-9a-f]{32}))\.([A-Za-z0-9_-]{40,50100}))\.([0-9a-f]{16})$/.exec(text.trim());
+    if(!m||!globalThis.crypto?.subtle||await check(m[1])!==m[6])throw Error('fragment');
+    return {header:m[2],format:m[3],id:m[4],payload:m[5],receipt:m[6]};
+  }
+  async function readReply(offer,text){
+    const packet=await envelope(text);
+    if(packet.id!==await route(offer))throw Error('foreign');
+    const bytes=decode(packet.payload);
+    const raw=await crypto.subtle.decrypt(cipher(bytes.subarray(0,12),packet.header),await key(offer),bytes.subarray(12));
+    return unpack(new Uint8Array(raw),packet.format,false);
+  }
+  return {prefix,replyPrefix,base,create,read,route,reply,envelope,readReply};
+})();
+
+// One short-lived browser channel per pending invitation. No storage, polling
+// service or second peer connection. Only acknowledge after WebRTC accepts.
+const ReplyChannel=(()=>{
+  function open(id){
+    if(location.origin!==new URL(SailInvite.base()).origin)return null;
+    try{return new BroadcastChannel('naval-battle/reply/1/'+id);}catch{return null;}
+  }
+  function listen(id,accept){
+    const channel=open(id);
+    if(!channel)return null;
+    channel.onmessage=async({data})=>{
+      if(typeof data!=='string'||data.length>55000||!data.startsWith(SailInvite.replyPrefix))return;
+      const state=await accept(data);
+      if(!state)return;
+      try{channel.postMessage({receipt:data.slice(-16),state});}catch{ /* cancelled while verifying */ }
+      if(state==='accepted')channel.close();
+    };
+    return channel;
+  }
+  function deliver(fragment,packet){
+    const channel=open(packet.id);
+    if(!channel)return Promise.resolve('missing');
+    return new Promise(resolve=>{
+      function finish(state){clearTimeout(timer);channel.close();resolve(state);}
+      const timer=setTimeout(()=>finish('missing'),3500);
+      channel.onmessage=({data})=>{
+        if(data?.receipt===packet.receipt&&['accepted','rejected'].includes(data.state))finish(data.state);
+      };
+      try{channel.postMessage(fragment);}catch{finish('missing');}
+    });
+  }
+  return {listen,deliver};
 })();
 
 class Passage {
@@ -5083,7 +5162,7 @@ class Passage {
   }
   wire(ch){
     this.channel=ch;
-    ch.onopen=()=>{if(!this.closed){this.open=true;this.onOpen();}};
+    ch.onopen=()=>{if(!this.closed){this.stopReplies();this.open=true;this.onOpen();}};
     ch.onmessage=e=>{
       if(this.closed)return;
       try{
@@ -5148,16 +5227,19 @@ class Passage {
     if(!this.closed&&results.every(r=>r.status==='rejected'))this.drop('Ссылка повреждена. Попроси новое приглашение.');
   }
   async accept(text){await this.pc.setRemoteDescription(Passage.read(text,false));}
+  stopReplies(){
+    this.replies?.close();this.replies=null;this.acceptReply=null;
+  }
   drop(reason){
     if(this.closed)return;
     this.close();this.onDrop(reason);
   }
   close(){
     if(this.closed)return;
-    this.closed=true;this.addresses=null;this.channel?.close();this.pc.close();
+    this.closed=true;this.stopReplies();this.addresses=null;this.channel?.close();this.pc.close();
   }
 }
-if(typeof module!=='undefined'&&module.exports)module.exports={SailInvite,Passage};
+if(typeof module!=='undefined'&&module.exports)module.exports={SailInvite,Passage,ReplyChannel};
 
 </script>
   <script>
@@ -6247,7 +6329,9 @@ function supportsDuel(){
 }
 function invite(){
   if(!supportsDuel())return;
-  modal('Дуэль с другом','<p>Отправь другу ссылку. Когда он её откроет, игра подготовит для него ответный код.</p>'+
+  const offline=location.protocol==='file:';
+  modal('Дуэль с другом','<p>'+(offline?'В файле ответ можно вставить вручную. Для автоматического подключения <a class="duelHome" href="'+SailInvite.base()+'" target="_blank" rel="noopener noreferrer">открой игру на сайте</a>.':
+    'Отправь другу приглашение. Он пришлёт ссылку в ответ. Открой её в этом же браузере, и игра подключится сама.')+'</p>'+
     '<div class="seg"><button id="internet" class="chosen">Интернет</button><button id="lan">Одна сеть Wi-Fi</button></div>'+
     '<p class="note" id="privacy"></p>'+
     '<button class="bar primary" id="host">Создать приглашение</button>'+
@@ -6264,24 +6348,33 @@ function invite(){
   $('join').onclick=()=>exchange(false,local);
 }
 
+async function copyField(source){
+  try{await navigator.clipboard.writeText(source.value);return true;}
+  catch{
+    if(!source.isConnected)return false;
+    source.focus();source.select();source.setSelectionRange(0,source.value.length);
+    try{return document.execCommand('copy');}catch{return false;}
+  }
+}
 function exchange(host,local,fragment=''){
   const output='<textarea id="code" aria-label="Ваш код" autocomplete="off" readonly spellcheck="false"></textarea>';
   const input='<textarea id="incoming" maxlength="55000" aria-label="Код друга" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="'+
-    (host?'Вставь сюда ответный код SAIL2-…':'Вставь ссылку или код SAIL1-…')+'"></textarea>'+
+    (host?'Вставь ответную ссылку или код SAIL2-…':'Вставь ссылку или код SAIL1-…')+'"></textarea>'+
     '<button id="confirmCode" class="bar primary">'+(host?'Подключиться':'Создать ответ')+'</button>';
   const share=typeof navigator.share==='function'?'<button class="sendInvite" id="shareInvite" disabled>'+badge('load')+'Поделиться</button>':'';
-  const actions=(id,txt)=>'<div class="inviteActions"><button id="'+id+'" class="bar primary" disabled>'+txt+'</button>'+share+'</div>';
-  const safety='<p class="note privateInvite">Ссылка и коды могут содержать IP-адрес. Отправляй их только другу в личку.</p>';
+  const shareLink='<div id="inviteOutput"><input id="inviteLink" type="text" aria-label="'+(host?'Ссылка на дуэль':'Ответная ссылка')+'" readonly autocomplete="off" spellcheck="false" placeholder="Готовим ссылку…">'+
+    '<div class="inviteActions"><button id="copyLink" class="bar primary" disabled>'+(host?'Скопировать ссылку':'Скопировать ответную ссылку')+'</button>'+share+'</div></div>';
+  const manual='<details id="manual"><summary>Отправить код вручную</summary>'+output+'<button id="copy" class="bar" disabled>Скопировать код</button></details>';
+  const safety='<p class="note privateInvite">В ссылках и кодах могут быть IP-адреса. Отправляй их только другу в личку.</p>';
   const step=(num,txt)=>'<div class="inviteStep"><span>'+num+'</span>'+txt+'</div>';
   const localName=()=>local?'Одна сеть Wi-Fi':'Интернет';
-  const hostView=step(1,'Отправь ссылку другу')+
-    '<div id="inviteOutput"><input id="inviteLink" type="text" aria-label="Ссылка на дуэль" readonly autocomplete="off" spellcheck="false" placeholder="Готовим ссылку…">'+
-    actions('copyLink','Скопировать ссылку')+'</div>'+
-    '<details id="manual"><summary>Отправить код вручную</summary>'+output+'<button id="copy" class="bar" disabled>Скопировать код</button></details>'+
-    step(2,'Дождись ответа друга')+input;
+  const hostView=step(1,'Отправь приглашение другу')+shareLink+manual+
+    '<div id="receive">'+step(2,'Открой ответную ссылку')+
+    '<p class="note" id="howReply">Оставь эту вкладку открытой. Нажми на ссылку от друга в том же профиле браузера.</p>'+
+    '<details id="pasteReply"><summary>Вставить ссылку или код</summary>'+input+'</details></div>';
   const guestView='<div id="enterOffer"'+(fragment?' hidden':'')+'><p>Вставь приглашение от друга.</p>'+input+'</div>'+
-    '<div id="reply" hidden><p>Скопируй ответный код и отправь его другу. Он вставит код в игре, и вы перейдёте к расстановке.</p>'+
-    output+actions('copy','Скопировать ответ')+'</div>';
+    '<div id="reply" hidden><p id="howReply">Отправь эту ссылку другу. Когда он её откроет, вы перейдёте к расстановке флота.</p>'+
+    shareLink+manual+'</div>';
   modal(host?'Приглашение':'Ответ другу',
     '<div class="duelForm"><div class="duelMode" id="duelMode">'+(fragment?'Приглашение на дуэль':localName())+'</div>'+
     (host?hostView:guestView)+'<p id="status" role="status" aria-live="polite"></p>'+safety+
@@ -6289,7 +6382,7 @@ function exchange(host,local,fragment=''){
   const status=$('status'),button=$('confirmCode'),area=$('incoming'),code=$('code');
   const copy=$('copy'),copyLink=$('copyLink'),field=$('inviteLink'),shareButton=$('shareInvite');
   const active=()=>dialog.open&&status.isConnected;
-  let peer=null;
+  let peer=null,accepting=false;
   function create(){
     task?.close();
     const next=new Passage(local,()=>{
@@ -6303,32 +6396,30 @@ function exchange(host,local,fragment=''){
     return next;
   }
   const release=()=>{if(!host)peer?.releaseAddresses();};
-  code.oncopy=release;
+  code.oncopy=field.oncopy=release;
   function sent(source){
     if(!active())return;
     if(!host)release();
     const btn=source===field?copyLink:copy;
-    btn.textContent=source===field?'Ссылка скопирована':host?'Код скопирован':'Ответ скопирован';
-    status.textContent=host?'Оставь окно открытым до ответа друга.':'Ждём, пока друг введёт твой код. Не закрывай окно.';
+    btn.textContent=source===field?'Ссылка скопирована':'Код скопирован';
+    if(host&&source===code)$('pasteReply').open=true;
+    status.textContent=host?'Ждём ответа друга…':'Ждём подключения друга. Оставь вкладку открытой.';
   }
   async function copyFrom(source){
     if(!source?.value)return;
-    try{await navigator.clipboard.writeText(source.value);}
-    catch{
-      if(!active())return;
-      source.focus();source.select();source.setSelectionRange(0,source.value.length);
-      try{if(!document.execCommand('copy'))throw Error();}
-      catch{status.textContent='Текст выделен. Скопируй его вручную.';return;}
-    }
-    sent(source);
+    if(await copyField(source))sent(source);
+    else if(active())status.textContent='Текст выделен. Скопируй его вручную.';
   }
-  for(const el of [code,field])if(el)el.onclick=()=>el.select();
+  for(const el of [code,field])el.onclick=()=>el.select();
   copy.onclick=()=>copyFrom(code);
-  if(copyLink)copyLink.onclick=()=>copyFrom(field);
+  copyLink.onclick=()=>copyFrom(field);
   if(shareButton)shareButton.onclick=async()=>{
     try{
-      await navigator.share(host?{url:field.value}:{text:code.value});
-      if(active())release();
+      await navigator.share({url:field.value});
+      if(active()){
+        release();
+        status.textContent=host?'Ждём ответа друга…':'Ждём подключения друга. Оставь вкладку открытой.';
+      }
     }catch(e){if(active()&&e.name!=='AbortError')status.textContent='Нажми кнопку копирования и отправь сообщение вручную.';}
   };
   function error(e,viaLink=false){
@@ -6339,7 +6430,9 @@ function exchange(host,local,fragment=''){
       $('duelMode').textContent=localName();
     }
     status.textContent=e.message==='noice'?'Нет сетевых адресов. Проверь подключение.':
-      e.message==='unsupported'?'Браузер не умеет распаковать ссылку. Попроси друга отправить код SAIL1 вручную.':
+      e.message==='unsupported'?'Браузер не умеет распаковать ссылку. Попроси друга отправить код '+(host?'SAIL2':'SAIL1')+' вручную.':
+      e.message==='foreign'?'Это ответ на другое приглашение. Открой его в нужной вкладке или попроси друга ответить заново.':
+      host&&viaLink?'Не удалось прочитать ответ. Попроси друга прислать ссылку целиком или код SAIL2.':
       viaLink?'Ссылка неполная или повреждена. Вставь её целиком или попроси друга прислать код SAIL1.':
       'Проверь, что код скопирован целиком и относится к этой дуэли.';
     button.disabled=host&&!code.value;
@@ -6354,6 +6447,13 @@ function exchange(host,local,fragment=''){
     },24000);
   }
   $('restartInvite').onclick=()=>{hide();exchange(host,local);};
+  function showLink(url){
+    field.value=url;copyLink.disabled=false;if(shareButton)shareButton.disabled=false;
+  }
+  function manualOnly(){
+    $('inviteOutput').hidden=true;$('manual').open=true;
+    $('manual').querySelector('summary').textContent=host?'Код приглашения':'Ответный код';
+  }
   async function offer(){
     button.disabled=true;
     status.textContent='Ищем сетевые адреса…';
@@ -6361,23 +6461,32 @@ function exchange(host,local,fragment=''){
       const next=create(),value=await next.host();
       if(!active()||next.closed)return;
       code.value=value;
-      copy.disabled=button.disabled=false;
       try{
-        const url=await SailInvite.create(value,local);
+        const [url,id]=await Promise.all([SailInvite.create(value,local),SailInvite.route(value)]);
         if(!active()||next.closed)return;
-        field.value=url;copyLink.disabled=false;if(shareButton)shareButton.disabled=false;
-        status.textContent='Оставь окно открытым до ответа друга.';
+        next.replyId=id;
+        next.acceptReply=connect;
+        next.replies=ReplyChannel.listen(id,connect);
+        showLink(url);
+        status.textContent='';
       }catch{
-        if(!active())return;
-        $('inviteOutput').hidden=true;$('manual').open=true;
+        if(!active()||next.closed)return;
+        manualOnly();
         status.textContent='Создать ссылку не удалось. Отправь другу код вручную.';
       }
+      if(!next.replies){
+        $('receive').querySelector('.inviteStep').lastChild.textContent='Вставь ответ друга';
+        $('howReply').textContent=location.protocol==='file:'?'Игра открыта с диска. Скопируй ответную ссылку из переписки и вставь её сюда.':
+          'Связь между вкладками недоступна. Вставь сюда ответную ссылку или код друга.';
+        $('pasteReply').open=true;
+      }
+      copy.disabled=button.disabled=false;
     }catch(e){error(e);}
   }
   async function answer(text){
     const viaLink=text.includes(SailInvite.prefix);
     button.disabled=true;
-    status.textContent='Готовим ответный код…';
+    status.textContent=viaLink?'Готовим ответную ссылку…':'Готовим ответный код…';
     try{
       let token=text;
       if(viaLink){
@@ -6389,28 +6498,103 @@ function exchange(host,local,fragment=''){
       Passage.read(token,true);
       const next=create(),value=await next.join(token,viaLink);
       if(!active()||next.closed)return;
-      code.value=value;copy.disabled=false;if(shareButton)shareButton.disabled=false;
+      code.value=value;copy.disabled=false;
+      if(viaLink){
+        try{
+          const url=await SailInvite.reply(token,value);
+          if(!active()||next.closed)return;
+          showLink(url);
+        }catch{ /* SAIL2 remains available without the URL codec. */ }
+      }
+      if(!active()||next.closed)return;
+      if(!field.value){
+        manualOnly();
+        $('howReply').textContent='Отправь ответный код другу. Он вставит его в окне приглашения.';
+      }
       $('enterOffer').hidden=true;$('reply').hidden=false;
       status.textContent='Оставь окно открытым до начала боя.';
       dialog.scrollTop=0;
     }catch(e){error(e,viaLink);}
   }
-  button.onclick=async()=>{
-    if(!host)return answer(area.value.trim());
-    button.disabled=true;status.textContent='Устанавливаем соединение…';
+  async function connect(text){
+    if(!active()||accepting||!peer||peer.closed||task!==peer||button.disabled)return;
+    const viaLink=text.includes(SailInvite.replyPrefix);
+    accepting=button.disabled=true;
+    status.textContent='Проверяем ответ…';
     try{
-      await peer.accept(area.value);
-      if(!peer.closed)timed(peer);
-    }catch(e){error(e);}
-  };
+      const answer=viaLink?await SailInvite.readReply(code.value,text):text;
+      if(!active()||peer.closed||task!==peer)return;
+      await peer.accept(answer);
+      if(peer.closed)return;
+      timed(peer);
+      if(active()){
+        status.textContent='Ответ получен. Устанавливаем соединение…';
+        $('pasteReply').open=false;
+        area.value='';
+      }
+      return 'accepted';
+    }catch(e){
+      accepting=false;
+      error(e,viaLink);
+      return 'rejected';
+    }
+  }
+  button.onclick=()=>host?connect(area.value.trim()):answer(area.value.trim());
   if(host)offer();
   else if(fragment)answer(fragment);
 }
 
+// The return tab is a courier. Don't start a second game, render a second
+// ocean or write settings here. A hash change inside a game keeps it intact.
+const replyPage=location.hash.startsWith(SailInvite.replyPrefix);
+let delivery=0;
+async function takeReply(fragment){
+  const attempt=++delivery;
+  if(replyPage){
+    modal('Ответ друга','<p role="status">Ищем вкладку с приглашением…</p>',false,'compass');
+  }
+  let state;
+  try{
+    const packet=await SailInvite.envelope(fragment);
+    if(attempt!==delivery)return;
+    state=task?.replyId===packet.id&&task.acceptReply?
+      await task.acceptReply(fragment):await ReplyChannel.deliver(fragment,packet);
+  }catch{state='rejected';}
+  if(attempt!==delivery||!state)return;
+  if(!replyPage){
+    const message=state==='accepted'?'Ответ передан в игру.':state==='missing'?'Вкладка с этим приглашением не найдена.':'Проверь ответную ссылку.';
+    if(task?.acceptReply&&state==='missing'&&$('status'))$('status').textContent=message;
+    else notify(message);
+    return;
+  }
+  if(state==='accepted'){
+    document.title='Ответ передан · Красный корсар';
+    modal('Ответ передан','<p role="status">Игра подключается. Вернись во вкладку, где ты создал приглашение. Эту вкладку можно закрыть.</p>',false,'check');
+    if(history.length===1&&window.top===window)window.close();
+    return;
+  }
+  if(state==='rejected'){
+    modal('Проверь ссылку','<p role="alert">Ответ повреждён или не подходит к приглашению. Попроси друга ещё раз отправить ссылку целиком или код SAIL2.</p>',false,'flag');
+    return;
+  }
+  modal('Игра не найдена','<div class="duelForm"><p role="status">Открой ответ в том же браузере и профиле, где ты создал приглашение.</p>'+
+    '<p class="note">Или скопируй ссылку и выбери «Вставить ссылку или код» в окне приглашения. Если ты закрыл игру или обновил страницу, создай новое приглашение.</p>'+
+    '<input id="returnLink" aria-label="Ответная ссылка" readonly autocomplete="off" spellcheck="false">'+
+    '<button class="bar primary" id="copyReturn">Скопировать ссылку</button>'+
+    '<button class="bar" id="retryReturn">Найти вкладку ещё раз</button></div>',false,'anchor');
+  const field=$('returnLink'),btn=$('copyReturn');
+  field.value=SailInvite.base()+fragment;
+  field.onclick=()=>field.select();
+  btn.onclick=async()=>{btn.textContent=await copyField(field)?'Ссылка скопирована':'Скопируй выделенный текст';};
+  $('retryReturn').onclick=()=>takeReply(fragment);
+}
 function takeInvite(){
   const fragment=location.hash;
-  if(!fragment.startsWith(SailInvite.prefix))return;
+  const reply=fragment.startsWith(SailInvite.replyPrefix);
+  if(!reply&&!fragment.startsWith(SailInvite.prefix))return;
+  if(replyPage&&!reply){location.reload();return;}
   try{history.replaceState(history.state,'',location.href.split('#')[0]);}catch{ /* file: can limit History access */ }
+  if(reply)return takeReply(fragment);
   if(page!=='home'||task||link||dialog.open){
     notify('Открой приглашение в отдельной вкладке.');
     return;
@@ -6477,21 +6661,26 @@ window.addEventListener('keydown',e=>{
   if(page==='home'&&e.key==='ArrowLeft')choose(display-1);
 });
 addEventListener('resize',()=>{if(page==='dock')scene.set('dock',g.boards[seat][current].length,innerHeight<innerWidth?$('dock-window'):null);});
-if(!saved||saved.mode!=='ai'||saved.win!==-1||!saved.boards?.every(Fleet.valid))saved=null;
-initStage();
-if(scene.climate)wireSky($('forecast'));else $('skyButton').hidden=true;
-// Keep image sources small during board updates, including in the portable file.
-for(let n=1;n<=4;n++){
-  const src=sprites[n];
-  if(src.startsWith('data:image/png;base64,')){
-    const bytes=Uint8Array.from(atob(src.split(',')[1]),ch=>ch.charCodeAt(0));
-    sprites[n]=URL.createObjectURL(new Blob([bytes],{type:'image/png'}));
+if(replyPage){
+  document.body.classList.add('ready','replyPage');
+  $('app').hidden=true;
+}else{
+  if(!saved||saved.mode!=='ai'||saved.win!==-1||!saved.boards?.every(Fleet.valid))saved=null;
+  initStage();
+  if(scene.climate)wireSky($('forecast'));else $('skyButton').hidden=true;
+  // Keep image sources small during board updates, including in the portable file.
+  for(let n=1;n<=4;n++){
+    const src=sprites[n];
+    if(src.startsWith('data:image/png;base64,')){
+      const bytes=Uint8Array.from(atob(src.split(',')[1]),ch=>ch.charCodeAt(0));
+      sprites[n]=URL.createObjectURL(new Blob([bytes],{type:'image/png'}));
+    }
   }
+  $('openProfile').onclick=()=>ledger();
+  $('shipyard').onclick=openYard;$('exitYard').onclick=closeYard;
+  $('showResult').onclick=showResult;
+  applyPref();resetLog();home();
 }
-$('openProfile').onclick=()=>ledger();
-$('shipyard').onclick=openYard;$('exitYard').onclick=closeYard;
-$('showResult').onclick=showResult;
-applyPref();resetLog();home();
 addEventListener('hashchange',takeInvite);
 takeInvite();
 
