@@ -769,6 +769,14 @@ dialog.results{
 #bridgeForm #bridgeStatus:empty{display:none}
 #bridgeForm #bridgeOffer{margin-top:1em}
 #bridgeForm #bridgeOffer input{font-size:14px}
+#bridgeForm .directNote p{font-size:.87em}
+#bridgePaths{margin:.85em auto .4em;border-block:1px solid #e8ba7040;padding:.6em 0}
+#bridgePaths span{display:flex;align-items:baseline;justify-content:space-between;gap:.45em;font-size:.86em;line-height:1.55;color:#cee4e6}
+#bridgePaths b{color:#c3d6dd;font-weight:600}
+#bridgePaths b[data-state=ok]{color:#87e8cb}
+#bridgePaths b[data-state=failed]{color:#ffb6a2}
+#bridgePaths b[data-state=testing]{color:#ffe0a2}
+dialog:has(#bridgePaths:not([hidden])) .sign{display:none}
 .duelForm .routeInfo{font-size:.87em;font-weight:600;line-height:1.42;color:#b1dada;margin:.69em auto;text-align:center}
 .duelForm #startChecks{display:flex;margin:.27em auto;font-size:.92em}
 .duelForm #tryBridge{margin-top:.46em}
