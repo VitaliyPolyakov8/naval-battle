@@ -738,6 +738,44 @@ dialog.results{
 .celebration :is(header,#rangeUI,#foot,#notice){visibility:hidden!important}
 
 
+/* Private invitation and two-step WebRTC handshake */
+.duelForm .duelMode{text-align:center;font-weight:600;letter-spacing:.03em;color:#a8d1d6;margin:-.35em 0 1.1em;font-size:.92em}
+.inviteStep{display:flex;align-items:center;gap:.56em;margin:1.04em 0 .58em;font:700 1.09em var(--display)}
+.inviteStep span{display:inline-grid;place-items:center;flex:none;width:1.6em;height:1.6em;background:#f9d793;color:#19354a;border-radius:50%}
+.duelForm input,.duelForm textarea{
+  appearance:none;display:block;width:100%;border-radius:3px;border:1px solid #87b0bd8a;
+  color:#e7f2f3;background:#001c2eb3;padding:.62em .7em;font:14px/1.39 Consolas,monospace;
+  user-select:text;pointer-events:auto
+}
+.duelForm input{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.duelForm textarea{height:4.15em}
+.duelForm :is(input,textarea)::placeholder{color:#8eafbe}
+.duelForm :is(input,textarea):focus{outline:2px solid #f8d491;outline-offset:1px}
+.duelForm .bar{margin-top:.55em;font-size:clamp(16px,2.4vh,21px)}
+.duelForm details{margin:.65em 0 1em;text-align:center;border-bottom:1px solid #b1c7ce40;padding-bottom:.7em}
+.duelForm summary,.sendInvite{cursor:pointer;color:#f6d590;font-size:.95em;font-weight:600;padding:.33em}
+.duelForm summary:hover,.sendInvite:hover{color:#fff3be}
+.duelForm summary::marker{font-size:.76em}
+.duelForm details textarea{margin-top:.62em;text-align:left}
+.duelForm .inviteActions{text-align:center}
+.sendInvite{display:inline-flex;align-items:center;gap:.4em;margin-top:.38em}
+.sendInvite i{width:1.15em;height:1.15em}
+.duelForm .privateInvite{margin-bottom:0;font-size:.84em}
+.duelForm #status{font-size:.92em;line-height:1.3}
+.duelForm #reply p{margin-bottom:1em}
+@media(max-width:500px){
+  dialog:has(.duelForm){padding:23px 18px;font-size:14px}
+  .duelForm input,.duelForm textarea{font-size:16px}
+  .duelForm textarea{height:3.98em}
+}
+@media(max-height:630px){
+  dialog:has(.duelForm){padding-block:19px}
+  .inviteStep{margin-top:.66em;font-size:1em}
+  .duelForm .bar{height:40px}
+  .duelForm details{margin:.5em 0;padding-bottom:.44em}
+  .duelForm p{margin:8px 0}
+}
+
 </style>
 </head>
 <body data-page="home">
@@ -4979,6 +5017,61 @@ const Bells=(()=>{
 'use strict';
 // Manual SDP signalling. Only the two players exchange game messages.
 // No name or room directory. STUN is optional and is never called for local play.
+// A fragment transports a single offer. The checksum catches truncated messages,
+// not forged offers. The recipient should only trust invitations from friends.
+const SailInvite=(()=>{
+  const prefix='#duel=',home='https://vitaliypolyakov8.github.io/naval-battle/';
+  const toBytes=str=>Uint8Array.from(str,c=>c.charCodeAt(0));
+  const bin=bytes=>String.fromCharCode(...bytes);
+  const encode=bytes=>btoa(bin(bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  const decode=txt=>toBytes(atob(txt.replace(/-/g,'+').replace(/_/g,'/')));
+  async function check(txt){
+    const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(txt));
+    return Array.from(new Uint8Array(bytes,0,8),n=>n.toString(16).padStart(2,'0')).join('');
+  }
+  async function transform(bytes,stream){
+    const reader=new Blob([bytes]).stream().pipeThrough(stream).getReader();
+    const result=new Uint8Array(37500);
+    let used=0;
+    for(;;){
+      const {value,done}=await reader.read();
+      if(done)break;
+      if(used+value.length>result.length){await reader.cancel();throw Error('size');}
+      result.set(value,used);used+=value.length;
+    }
+    return result.subarray(0,used);
+  }
+  async function create(code,local){
+    const sdp=toBytes(Passage.read(code,true).sdp);
+    let bytes=sdp;
+    if(typeof CompressionStream==='function'){
+      try{
+        const zipped=await transform(sdp,new CompressionStream('deflate'));
+        if(zipped.length<sdp.length)bytes=zipped;
+      }catch{ /* The plain variant works on older browsers. */ }
+    }
+    const tag='1'+(local?'l':'i')+(bytes===sdp?'r':'z')+'.'+encode(bytes);
+    // Never share a file path, an existing query string or a localhost URL.
+    const base=location.protocol==='https:'&&location.hostname.endsWith('.github.io')?
+      location.origin+location.pathname:home;
+    return base+prefix+tag+'.'+await check(tag);
+  }
+  async function read(text){
+    if(text.length>55000)throw Error('size');
+    const match=/^(?:https?:\/\/[^#\s]+)?#duel=(1([il])([rz])\.([A-Za-z0-9_-]{1,50000}))\.([0-9a-f]{16})$/.exec(text.trim());
+    if(!match||!globalThis.crypto?.subtle||await check(match[1])!==match[5])throw Error('fragment');
+    let data=decode(match[4]);
+    if(match[3]==='z'){
+      if(typeof DecompressionStream!=='function')throw Error('unsupported');
+      data=await transform(data,new DecompressionStream('deflate'));
+    }
+    const code='SAIL1-'+btoa(bin(data));
+    Passage.read(code,true);
+    return {code,local:match[2]==='l'};
+  }
+  return {prefix,create,read};
+})();
+
 class Passage {
   constructor(local,onOpen,onMessage,onDrop){
     this.pc=new RTCPeerConnection({iceServers:local?[]:[{urls:'stun:stun.l.google.com:19302'}]});
@@ -5010,7 +5103,10 @@ class Passage {
     const src=text.replace(/\s/g,'');
     if(!src.startsWith(offer?'SAIL1-':'SAIL2-')||src.length>50000)throw Error('code');
     const sdp=atob(src.slice(6));
-    if(!sdp.startsWith('v=0')||!sdp.includes('m=application ')||/m=(audio|video) /.test(sdp))throw Error('code');
+    const media=sdp.match(/^m=.*$/gmi);
+    if(!/^v=0\r?\n/.test(sdp)||media?.length!==1||!/^m=application .*\bSCTP\b/i.test(media[0])||
+      !/^a=ice-ufrag:/m.test(sdp)||!/^a=ice-pwd:/m.test(sdp)||!/^a=fingerprint:/m.test(sdp)||
+      !/^a=candidate:/m.test(sdp)||sdp.includes('\0'))throw Error('code');
     return {type:offer?'offer':'answer',sdp};
   }
   async prepare(desc){
@@ -5029,7 +5125,28 @@ class Passage {
     return (desc.type==='offer'?'SAIL1-':'SAIL2-')+btoa(sdp);
   }
   async host(){this.wire(this.pc.createDataChannel('corsairs'));return this.prepare(await this.pc.createOffer());}
-  async join(text){await this.pc.setRemoteDescription(Passage.read(text,true));return this.prepare(await this.pc.createAnswer());}
+  async join(text,waitForCopy=false){
+    const offer=Passage.read(text,true);
+    if(waitForCopy){
+      // Prepare the reply on page load. Hold remote addresses until the user
+      // copies/shares it, so a link preview cannot initiate checks to a host.
+      const lines=offer.sdp.split(/\r\n|\r|\n/).map(s=>s.trim()).filter(Boolean);
+      this.addresses=lines.filter(s=>/^a=candidate:/i.test(s)).map(s=>s.slice(2));
+      if(!this.addresses.length||this.addresses.length>128)throw Error('code');
+      offer.sdp=lines.filter(s=>!/^a=(candidate:|end-of-candidates|remote-candidates:)/i.test(s))
+        .map(s=>s.startsWith('c=')?'c=IN IP4 0.0.0.0':s.replace(/^m=application \d+ /,'m=application 9 '))
+        .join('\r\n')+'\r\n';
+    }
+    await this.pc.setRemoteDescription(offer);
+    return this.prepare(await this.pc.createAnswer());
+  }
+  async releaseAddresses(){
+    if(!this.addresses||this.closed)return;
+    const list=this.addresses;
+    this.addresses=null;
+    const results=await Promise.allSettled(list.map(candidate=>this.pc.addIceCandidate({candidate,sdpMLineIndex:0})));
+    if(!this.closed&&results.every(r=>r.status==='rejected'))this.drop('Ссылка повреждена. Попроси новое приглашение.');
+  }
   async accept(text){await this.pc.setRemoteDescription(Passage.read(text,false));}
   drop(reason){
     if(this.closed)return;
@@ -5037,9 +5154,10 @@ class Passage {
   }
   close(){
     if(this.closed)return;
-    this.closed=true;this.channel?.close();this.pc.close();
+    this.closed=true;this.addresses=null;this.channel?.close();this.pc.close();
   }
 }
+if(typeof module!=='undefined'&&module.exports)module.exports={SailInvite,Passage};
 
 </script>
   <script>
@@ -5695,6 +5813,7 @@ function modal(title,body,close=true,iconName=''){
 function hide(){
   if(task&&!task.open){task.close();task=null;}
   dialog.close();
+  if(dialog.querySelector('.duelForm'))dialog.replaceChildren();
 }
 dialog.addEventListener('cancel',e=>{e.preventDefault();if(!dialog.dataset.lock)hide();});
 dialog.addEventListener('click',e=>{
@@ -6121,85 +6240,186 @@ function connectDrop(reason){
   $('cancelLink').onclick=home;
 }
 
+function supportsDuel(){
+  if(window.RTCPeerConnection)return true;
+  modal('Дуэль недоступна','<p>Для прямой связи нужен браузер с поддержкой WebRTC. Попробуй Chrome или Edge.</p>');
+  return false;
+}
 function invite(){
-  if(!window.RTCPeerConnection){modal('Дуэль недоступна','<p>Для прямой связи нужен браузер с поддержкой WebRTC. Попробуй Chrome или Edge.</p>');return;}
-  modal('Дуэль с другом',`<p>Оба откройте игру. Один создаёт приглашение, второй отправляет ему ответный код. После обмена начнётся расстановка.</p>
-    <div class="seg"><button id="internet" class="chosen">Интернет</button><button id="lan">Одна сеть Wi-Fi</button></div>
-    <p class="note" id="privacy"></p>
-    <button class="bar primary" id="host">Создать приглашение</button>
-    <button class="bar" id="join">Ввести приглашение</button>`,true,'globe');
+  if(!supportsDuel())return;
+  modal('Дуэль с другом','<p>Отправь другу ссылку. Когда он её откроет, игра подготовит для него ответный код.</p>'+
+    '<div class="seg"><button id="internet" class="chosen">Интернет</button><button id="lan">Одна сеть Wi-Fi</button></div>'+
+    '<p class="note" id="privacy"></p>'+
+    '<button class="bar primary" id="host">Создать приглашение</button>'+
+    '<button class="bar" id="join">Ввести приглашение</button>',true,'globe');
   let local=false;
   function select(v){
     local=v;
     $('lan').classList.toggle('chosen',v);$('internet').classList.toggle('chosen',!v);
-    $('privacy').textContent=v?'Для устройств в одной локальной сети. Внешние службы не используются.':
-     'Прямая связь через WebRTC. Для поиска адреса используется STUN Google. Код может содержать твой IP-адрес. Передавай его только другу. В некоторых сетях прямое соединение невозможно.';
+    $('privacy').textContent=v?'Если оба устройства в одной сети, подключение обойдётся без внешнего STUN-сервиса.':
+      'Прямое соединение через WebRTC. Для поиска адреса используется STUN Google. Некоторые сети блокируют прямую связь.';
   }
   $('lan').onclick=()=>select(true);$('internet').onclick=()=>select(false);select(false);
   $('host').onclick=()=>exchange(true,local);
   $('join').onclick=()=>exchange(false,local);
 }
-function exchange(host,local){
-  const out=`<textarea id="code" aria-label="Ваш код" readonly></textarea><button id="copy" class="bar">Скопировать код</button>`;
-  const input=`<textarea id="incoming" placeholder="Вставь ${host?'ответный код':'приглашение'} целиком" aria-label="Код друга" spellcheck="false"></textarea><button id="confirmCode" class="bar primary">${host?'Подключиться':'Создать ответ'}</button>`;
-  modal(host?'Приглашение':'Ответ другу',host?
-    '<p>Отправь другу этот код в личном сообщении.</p>'+out+'<p>Вставь его ответ ниже.</p>'+input+'<p id="status"></p>':
-    '<p>Вставь код приглашения от друга.</p>'+input+'<div id="reply" hidden><p>Отправь этот ответ создателю игры. Оставь окно открытым.</p>'+out+'</div><p id="status"></p>');
+
+function exchange(host,local,fragment=''){
+  const output='<textarea id="code" aria-label="Ваш код" autocomplete="off" readonly spellcheck="false"></textarea>';
+  const input='<textarea id="incoming" maxlength="55000" aria-label="Код друга" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="'+
+    (host?'Вставь сюда ответный код SAIL2-…':'Вставь ссылку или код SAIL1-…')+'"></textarea>'+
+    '<button id="confirmCode" class="bar primary">'+(host?'Подключиться':'Создать ответ')+'</button>';
+  const share=typeof navigator.share==='function'?'<button class="sendInvite" id="shareInvite" disabled>'+badge('load')+'Поделиться</button>':'';
+  const actions=(id,txt)=>'<div class="inviteActions"><button id="'+id+'" class="bar primary" disabled>'+txt+'</button>'+share+'</div>';
+  const safety='<p class="note privateInvite">Ссылка и коды могут содержать IP-адрес. Отправляй их только другу в личку.</p>';
+  const step=(num,txt)=>'<div class="inviteStep"><span>'+num+'</span>'+txt+'</div>';
+  const localName=()=>local?'Одна сеть Wi-Fi':'Интернет';
+  const hostView=step(1,'Отправь ссылку другу')+
+    '<div id="inviteOutput"><input id="inviteLink" type="text" aria-label="Ссылка на дуэль" readonly autocomplete="off" spellcheck="false" placeholder="Готовим ссылку…">'+
+    actions('copyLink','Скопировать ссылку')+'</div>'+
+    '<details id="manual"><summary>Отправить код вручную</summary>'+output+'<button id="copy" class="bar" disabled>Скопировать код</button></details>'+
+    step(2,'Дождись ответа друга')+input;
+  const guestView='<div id="enterOffer"'+(fragment?' hidden':'')+'><p>Вставь приглашение от друга.</p>'+input+'</div>'+
+    '<div id="reply" hidden><p>Скопируй ответный код и отправь его другу. Он вставит код в игре, и вы перейдёте к расстановке.</p>'+
+    output+actions('copy','Скопировать ответ')+'</div>';
+  modal(host?'Приглашение':'Ответ другу',
+    '<div class="duelForm"><div class="duelMode" id="duelMode">'+(fragment?'Приглашение на дуэль':localName())+'</div>'+
+    (host?hostView:guestView)+'<p id="status" role="status" aria-live="polite"></p>'+safety+
+    '<button class="bar" id="restartInvite" hidden>Создать заново</button></div>');
   const status=$('status'),button=$('confirmCode'),area=$('incoming'),code=$('code');
-  function open(){
-    link=task;task=null;messages.length=0;begin('net',0,host?0:1);
-  }
+  const copy=$('copy'),copyLink=$('copyLink'),field=$('inviteLink'),shareButton=$('shareInvite');
+  const active=()=>dialog.open&&status.isConnected;
+  let peer=null;
   function create(){
     task?.close();
-    task=new Passage(local,open,data=>{
+    const next=new Passage(local,()=>{
+      if(task!==next||!active()){next.close();return;}
+      link=next;task=null;messages.length=0;begin('net',0,host?0:1);
+    },data=>{
       if(messages.length>5)throw Error();
       messages.push(data);pump();
-    },connectDrop);
-    return task;
+    },reason=>{if(task===next||link===next)connectDrop(reason);});
+    peer=task=next;
+    return next;
   }
-  $('copy').onclick=async()=>{
-    try{await navigator.clipboard.writeText(code.value);$('copy').textContent='Код скопирован';}
+  const release=()=>{if(!host)peer?.releaseAddresses();};
+  code.oncopy=release;
+  function sent(source){
+    if(!active())return;
+    if(!host)release();
+    const btn=source===field?copyLink:copy;
+    btn.textContent=source===field?'Ссылка скопирована':host?'Код скопирован':'Ответ скопирован';
+    status.textContent=host?'Оставь окно открытым до ответа друга.':'Ждём, пока друг введёт твой код. Не закрывай окно.';
+  }
+  async function copyFrom(source){
+    if(!source?.value)return;
+    try{await navigator.clipboard.writeText(source.value);}
     catch{
-      code.focus();code.select();
-      try{if(!document.execCommand('copy'))throw Error();$('copy').textContent='Код скопирован';}
-      catch{status.textContent='Код выделен. Скопируй его вручную.';}
+      if(!active())return;
+      source.focus();source.select();source.setSelectionRange(0,source.value.length);
+      try{if(!document.execCommand('copy'))throw Error();}
+      catch{status.textContent='Текст выделен. Скопируй его вручную.';return;}
     }
-  };
-  function error(e){
-    if(!status.isConnected)return;
-    status.textContent=e.message==='noice'?'Нет сетевых адресов. Проверь подключение.':'Проверь, что код целиком скопирован из этой версии игры.';
-    button.disabled=false;
+    sent(source);
   }
-  function timed(peer){
+  for(const el of [code,field])if(el)el.onclick=()=>el.select();
+  copy.onclick=()=>copyFrom(code);
+  if(copyLink)copyLink.onclick=()=>copyFrom(field);
+  if(shareButton)shareButton.onclick=async()=>{
+    try{
+      await navigator.share(host?{url:field.value}:{text:code.value});
+      if(active())release();
+    }catch(e){if(active()&&e.name!=='AbortError')status.textContent='Нажми кнопку копирования и отправь сообщение вручную.';}
+  };
+  function error(e,viaLink=false){
+    if(!active()||peer?.closed)return;
+    if(!host){
+      if(peer){peer.close();if(task===peer)task=null;peer=null;}
+      $('enterOffer').hidden=false;
+      $('duelMode').textContent=localName();
+    }
+    status.textContent=e.message==='noice'?'Нет сетевых адресов. Проверь подключение.':
+      e.message==='unsupported'?'Браузер не умеет распаковать ссылку. Попроси друга отправить код SAIL1 вручную.':
+      viaLink?'Ссылка неполная или повреждена. Вставь её целиком или попроси друга прислать код SAIL1.':
+      'Проверь, что код скопирован целиком и относится к этой дуэли.';
+    button.disabled=host&&!code.value;
+    if(host&&button.disabled)$('restartInvite').hidden=false;
+  }
+  function timed(next){
     setTimeout(()=>{
-      if(task===peer&&status.isConnected&&!peer.open){
-        status.textContent='Нет связи. Проверьте, что оба кода переданы. Если сети блокируют прямую связь, попробуйте другой Wi-Fi или локальный режим.';
+      if(task===next&&active()&&!next.open){
+        status.textContent='Нет связи. Проверьте, что открыты обе вкладки. Если сеть блокирует прямое соединение, попробуйте другой Wi-Fi.';
+        $('restartInvite').hidden=false;
       }
     },24000);
   }
-  if(host){
-    button.disabled=$('copy').disabled=true;status.textContent='Создаём код…';
-    const peer=create();
-    peer.host().then(s=>{
-      if(peer.closed)return;code.value=s;
-      button.disabled=$('copy').disabled=false;status.textContent='Ожидаем ответ друга.';
-    }).catch(error);
-  }
-  button.onclick=async()=>{
-    button.disabled=true;status.textContent='Устанавливаем соединение…';
+  $('restartInvite').onclick=()=>{hide();exchange(host,local);};
+  async function offer(){
+    button.disabled=true;
+    status.textContent='Ищем сетевые адреса…';
     try{
-      if(host){
-        const peer=task;await peer.accept(area.value);
-        if(peer.closed)return;timed(peer);
-      }else{
-        const peer=create(),answer=await peer.join(area.value);
-        if(peer.closed)return;code.value=answer;$('reply').hidden=false;
-        button.hidden=true;area.readOnly=true;
-        status.textContent='Ждём, пока друг введёт твой код.';timed(peer);
+      const next=create(),value=await next.host();
+      if(!active()||next.closed)return;
+      code.value=value;
+      copy.disabled=button.disabled=false;
+      try{
+        const url=await SailInvite.create(value,local);
+        if(!active()||next.closed)return;
+        field.value=url;copyLink.disabled=false;if(shareButton)shareButton.disabled=false;
+        status.textContent='Оставь окно открытым до ответа друга.';
+      }catch{
+        if(!active())return;
+        $('inviteOutput').hidden=true;$('manual').open=true;
+        status.textContent='Создать ссылку не удалось. Отправь другу код вручную.';
       }
     }catch(e){error(e);}
+  }
+  async function answer(text){
+    const viaLink=text.includes(SailInvite.prefix);
+    button.disabled=true;
+    status.textContent='Готовим ответный код…';
+    try{
+      let token=text;
+      if(viaLink){
+        const decoded=await SailInvite.read(text);
+        if(!active())return;
+        local=decoded.local;token=decoded.code;
+        $('duelMode').textContent=localName();
+      }
+      Passage.read(token,true);
+      const next=create(),value=await next.join(token,viaLink);
+      if(!active()||next.closed)return;
+      code.value=value;copy.disabled=false;if(shareButton)shareButton.disabled=false;
+      $('enterOffer').hidden=true;$('reply').hidden=false;
+      status.textContent='Оставь окно открытым до начала боя.';
+      dialog.scrollTop=0;
+    }catch(e){error(e,viaLink);}
+  }
+  button.onclick=async()=>{
+    if(!host)return answer(area.value.trim());
+    button.disabled=true;status.textContent='Устанавливаем соединение…';
+    try{
+      await peer.accept(area.value);
+      if(!peer.closed)timed(peer);
+    }catch(e){error(e);}
   };
+  if(host)offer();
+  else if(fragment)answer(fragment);
 }
+
+function takeInvite(){
+  const fragment=location.hash;
+  if(!fragment.startsWith(SailInvite.prefix))return;
+  try{history.replaceState(history.state,'',location.href.split('#')[0]);}catch{ /* file: can limit History access */ }
+  if(page!=='home'||task||link||dialog.open){
+    notify('Открой приглашение в отдельной вкладке.');
+    return;
+  }
+  if(!$('yard').hidden)closeYard();
+  if(supportsDuel())exchange(false,false,fragment);
+}
+
+
 $('solo').onclick=()=>{
   if(!saved){begin('ai');return;}
   modal('Новая партия?','<p>После начала боя предыдущая сохранённая партия будет заменена.</p><div class="pair"><button class="glass" id="old">Продолжить</button><button class="glass" id="fresh">Начать новую</button></div>');
@@ -6272,6 +6492,8 @@ $('openProfile').onclick=()=>ledger();
 $('shipyard').onclick=openYard;$('exitYard').onclick=closeYard;
 $('showResult').onclick=showResult;
 applyPref();resetLog();home();
+addEventListener('hashchange',takeInvite);
+takeInvite();
 
 </script>
 </body>
