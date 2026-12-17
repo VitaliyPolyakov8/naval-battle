@@ -6559,8 +6559,8 @@ function bringBackDuel(peer,receipt){
   let retry;
   function restore(){
     clearTimeout(retry);
-    window.removeEventListener('focus',check);
-    document.removeEventListener('visibilitychange',check);
+    window.removeEventListener('pointerdown',restore,true);
+    window.removeEventListener('keydown',restore,true);
     window.removeEventListener('pagehide',restore);
     if(root.dataset.returnReceipt===receipt){
       delete root.dataset.returnReceipt;
@@ -6568,16 +6568,14 @@ function bringBackDuel(peer,receipt){
     }
     peer.clearReturn=null;
   }
-  function check(){
-    if(!document.hidden&&document.hasFocus())restore();
-  }
   function request(){
     try{window.focus();}catch{ /* The browser decides which tab to activate. */ }
-    check();
   }
   peer.clearReturn=restore;
-  window.addEventListener('focus',check);
-  document.addEventListener('visibilitychange',check);
+  // Embedded browsers can report focus for multiple tabs at the same time.
+  // Keep the marker until the user actually interacts with the game.
+  window.addEventListener('pointerdown',restore,true);
+  window.addEventListener('keydown',restore,true);
   window.addEventListener('pagehide',restore);
   // Closing a tab may briefly reactivate its opener. Retry once after the
   // acknowledgement, never after this page has been suspended in the background.
